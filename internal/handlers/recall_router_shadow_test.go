@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,15 @@ func TestRecallRouterShadowReturnsImmediately(t *testing.T) {
 	t.Setenv("RECALL_ROUTER_SHADOW_SCRIPT", script)
 	logPath := filepath.Join(dir, "shadow.jsonl")
 	t.Setenv("RECALL_ROUTER_SHADOW_LOG", logPath)
+	// The default interpreter is the owner's absolute path; on any other
+	// machine (CI included) the stub router needs whatever python3 there is.
+	if _, err := os.Stat(recallRouterDefaultPython); err != nil {
+		py, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("no python3 on this machine to run the stub router")
+		}
+		t.Setenv("RECALL_ROUTER_SHADOW_PYTHON", py)
+	}
 	start := time.Now()
 	got := recallRouterShadow("UserPromptSubmit", "", nil, `{"prompt":"test","session_id":"full-session-id"}`)
 	elapsed := time.Since(start)

@@ -16,6 +16,10 @@ func init() {
 	core.Register("UserPromptSubmit", core.Entry{Matcher: "", Handler: recallRouterShadow, Critical: false, ModuleName: "external"})
 }
 
+// recallRouterDefaultPython is the owner's interpreter; elsewhere set
+// RECALL_ROUTER_SHADOW_PYTHON, or the spawn fails and is logged as an error.
+const recallRouterDefaultPython = "/Users/joneshong/.local/bin/python3"
+
 func recallRouterShadow(_, _ string, _ map[string]any, rawInput string) core.HookResult {
 	started := time.Now()
 	var payload struct {
@@ -48,7 +52,7 @@ func recallRouterShadow(_, _ string, _ map[string]any, rawInput string) core.Hoo
 	}
 	python := os.Getenv("RECALL_ROUTER_SHADOW_PYTHON")
 	if python == "" {
-		python = "/Users/joneshong/.local/bin/python3"
+		python = recallRouterDefaultPython
 	}
 	cmd := exec.Command(python, "-I", script, "--shadow-log", logPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
