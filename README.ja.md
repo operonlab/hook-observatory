@@ -58,7 +58,7 @@ Claude Code、Codex、Antigravity、Grok、Copilot などの hook を、すべ�
 
 | | リリース v0.2.1 | 現在の `main` |
 |---|---|---|
-| 入手方法 | Homebrew、またはインストールスクリプト | クローンして `make install` |
+| 入手方法 | Homebrew | クローンして `./install.sh` |
 | CLI | Claude Code | 上の表にあるすべての CLI |
 | 必要なもの | macOS または Linux | Go 1.25+、`jq`、bash 4+ |
 
@@ -70,21 +70,17 @@ brew install hook-observatory
 hook-observatory --install   # registers the hooks in ~/.claude/settings.json
 ```
 
-### インストールスクリプト (v0.2.1)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/operonlab/hook-observatory/main/install.sh | bash
-```
-
-バイナリは `~/.claude/hooks/hook-observatory` に置かれ、11 のイベントの設定が `~/.claude/settings.json` に追加されます。既存の hook は残ります。`./install.sh --uninstall` は追加した設定を削除しますが、バイナリは自分で削除するまで残ります。
-
 ### ソースからビルド (`main`)
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
 cd hook-observatory
-make install   # build, ad-hoc sign, smoke test, then swap into ~/.claude/hooks/ atomically
+./install.sh   # build, copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
 ```
+
+`install.sh` はバイナリを `~/.claude/hooks/hook-observatory` に置き、11 のイベントの設定を `~/.claude/settings.json` に追加します。既存の hook は残ります。クローンしたディレクトリの中で実行してください。隣にあるソースからビルドするため、`curl` からパイプで実行しても動きません。`./install.sh --uninstall` は追加した設定を削除しますが、バイナリは自分で削除するまで残ります。
+
+macOS では、`git pull` のあとに `make install` でバイナリを再ビルドしてその場で置き換えられます（ad-hoc 署名、スモークテスト、アトミックな置き換え）。`settings.json` には触れないので、最初は `./install.sh` を実行してください。
 
 ## 別の CLI に接続する
 

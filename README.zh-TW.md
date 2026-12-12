@@ -58,7 +58,7 @@
 
 | | 發行版 v0.2.1 | 目前的 `main` |
 |---|---|---|
-| 取得方式 | Homebrew 或安裝腳本 | 複製儲存庫並執行 `make install` |
+| 取得方式 | Homebrew | 複製儲存庫後執行 `./install.sh` |
 | CLI | Claude Code | 上表所有 CLI |
 | 需求 | macOS 或 Linux | Go 1.25+、`jq`、bash 4+ |
 
@@ -70,21 +70,17 @@ brew install hook-observatory
 hook-observatory --install   # registers the hooks in ~/.claude/settings.json
 ```
 
-### 安裝腳本 (v0.2.1)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/operonlab/hook-observatory/main/install.sh | bash
-```
-
-腳本會把執行檔放在 `~/.claude/hooks/hook-observatory`，並將 11 個事件的設定合併進 `~/.claude/settings.json`，保留原有的 hook。`./install.sh --uninstall` 會移除它新增的設定；執行檔會保留，直到你自行刪除。
-
 ### 從原始碼建置 (`main`)
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
 cd hook-observatory
-make install   # build, ad-hoc sign, smoke test, then swap into ~/.claude/hooks/ atomically
+./install.sh   # build, copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
 ```
+
+`install.sh` 會把執行檔放在 `~/.claude/hooks/hook-observatory`，並將 11 個事件的設定合併進 `~/.claude/settings.json`，保留原有的 hook。請在複製下來的目錄裡執行：它會用旁邊的原始碼建置，所以用 `curl` 管線直接執行行不通。`./install.sh --uninstall` 會移除它新增的設定；執行檔會保留，直到你自行刪除。
+
+在 macOS 上，`git pull` 之後可以用 `make install` 重新建置並就地替換執行檔（ad-hoc 簽章、冒煙測試、原子替換）。它不會動 `settings.json`，所以第一次請先執行 `./install.sh`。
 
 ## 接上其他 CLI
 

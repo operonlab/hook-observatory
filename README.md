@@ -74,7 +74,7 @@ through the real CLI. ⚠️ **partial**: payloads parse, but the CLI's shell ca
 
 | | Release v0.2.1 | Current `main` |
 |---|---|---|
-| Get it | Homebrew, or the installer script | Clone and `make install` |
+| Get it | Homebrew | Clone, then `./install.sh` |
 | CLIs | Claude Code | All in the table above |
 | Requires | macOS or Linux | Go 1.25+, `jq`, bash 4+ |
 
@@ -86,23 +86,21 @@ brew install hook-observatory
 hook-observatory --install   # registers the hooks in ~/.claude/settings.json
 ```
 
-### Installer script (v0.2.1)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/operonlab/hook-observatory/main/install.sh | bash
-```
-
-It puts the binary at `~/.claude/hooks/hook-observatory` and merges entries for 11 events into
-`~/.claude/settings.json`, keeping any hooks already there. `./install.sh --uninstall` removes the entries
-it added; the binary stays until you delete it.
-
 ### From source (`main`)
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
 cd hook-observatory
-make install   # build, ad-hoc sign, smoke test, then swap into ~/.claude/hooks/ atomically
+./install.sh   # build, copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
 ```
+
+`install.sh` puts the binary at `~/.claude/hooks/hook-observatory` and merges entries for 11 events into
+`~/.claude/settings.json`, keeping any hooks already there. Run it from the clone: it builds from the files
+next to it, so piping it from `curl` does not work. `./install.sh --uninstall` removes the entries it added;
+the binary stays until you delete it.
+
+On macOS, after a `git pull`, `make install` rebuilds and swaps the binary in place (ad-hoc sign, smoke
+test, atomic swap). It does not touch `settings.json`, so run `./install.sh` once first.
 
 ## Wire another CLI
 

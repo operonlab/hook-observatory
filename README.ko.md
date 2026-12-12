@@ -58,7 +58,7 @@ Claude Code, Codex, Antigravity, Grok, Copilot 등의 모든 hook을 같은 바�
 
 | | 릴리스 v0.2.1 | 현재 `main` |
 |---|---|---|
-| 받는 방법 | Homebrew 또는 설치 스크립트 | 저장소를 복제하고 `make install` 실행 |
+| 받는 방법 | Homebrew | 저장소를 복제하고 `./install.sh` 실행 |
 | CLI | Claude Code | 위 표의 모든 CLI |
 | 요구 사항 | macOS 또는 Linux | Go 1.25+, `jq`, bash 4+ |
 
@@ -70,21 +70,17 @@ brew install hook-observatory
 hook-observatory --install   # registers the hooks in ~/.claude/settings.json
 ```
 
-### 설치 스크립트 (v0.2.1)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/operonlab/hook-observatory/main/install.sh | bash
-```
-
-바이너리를 `~/.claude/hooks/hook-observatory`에 두고, 기존 hook을 유지하면서 11개 이벤트의 항목을 `~/.claude/settings.json`에 병합합니다. `./install.sh --uninstall`은 추가한 항목을 제거합니다. 바이너리는 직접 삭제할 때까지 남습니다.
-
 ### 소스에서 빌드 (`main`)
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
 cd hook-observatory
-make install   # build, ad-hoc sign, smoke test, then swap into ~/.claude/hooks/ atomically
+./install.sh   # build, copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
 ```
+
+`install.sh`는 바이너리를 `~/.claude/hooks/hook-observatory`에 두고, 기존 hook을 유지하면서 11개 이벤트의 항목을 `~/.claude/settings.json`에 병합합니다. 복제한 디렉터리 안에서 실행하세요. 옆에 있는 소스로 빌드하기 때문에 `curl`에서 파이프로 실행하면 동작하지 않습니다. `./install.sh --uninstall`은 추가한 항목을 제거합니다. 바이너리는 직접 삭제할 때까지 남습니다.
+
+macOS에서는 `git pull` 후 `make install`로 바이너리를 다시 빌드해 그 자리에서 교체할 수 있습니다(ad-hoc 서명, 스모크 테스트, 원자적 교체). `settings.json`은 건드리지 않으므로 처음에는 `./install.sh`를 먼저 실행하세요.
 
 ## 다른 CLI 연결
 
