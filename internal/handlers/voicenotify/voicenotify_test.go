@@ -129,6 +129,25 @@ func TestCnNumeralDigitRange(t *testing.T) {
 	}
 }
 
+func TestTitleLabel(t *testing.T) {
+	cases := map[string]string{
+		// kitty graphics APC payloads that tmux stored as the pane title
+		// (2026-10-24: 「少爺，Ga=d,d=I,i=1,q=2任務完成了」).
+		"Ga=d,d=I,i=1,q=2": "",
+		"Ga=T,U=1,q=2,f=100,i=3,c=10,r=5;iVBORw0KGgo": "",
+		"Gi=7,s=1,v=1,a=q,t=d,f=24;AAAA":              "",
+		"✳ Seedance vs H3 six-clip test":              "Seedance vs H3 six-clip test",
+		"⠐ Go build fix":                              "Go build fix",
+		"Claude Code":                                 "",
+		"joneshong@mini":                              "",
+	}
+	for in, want := range cases {
+		if got := titleLabel(in); got != want {
+			t.Errorf("titleLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestIsWordCharCJK(t *testing.T) {
 	if !isWordChar('好') {
 		t.Error("CJK char must be word-like")
@@ -138,5 +157,25 @@ func TestIsWordCharCJK(t *testing.T) {
 	}
 	if !isWordChar('_') {
 		t.Error("underscore must be word")
+	}
+}
+
+func TestNotifySilenced(t *testing.T) {
+	// main (interactive) session: no opt-out env → speaks.
+	t.Setenv("CLAUDE_VOICE", "")
+	t.Setenv("CMUX_NO_NOTIFY", "")
+	if NotifySilenced() {
+		t.Error("no opt-out env → must NOT be silenced (main session speaks)")
+	}
+	// spawned automation worker (agentctl/mjs/headless) carries CMUX_NO_NOTIFY=1.
+	t.Setenv("CMUX_NO_NOTIFY", "1")
+	if !NotifySilenced() {
+		t.Error("CMUX_NO_NOTIFY=1 → must be silenced (spawned sub-agent)")
+	}
+	// global TTS kill switch still works independently.
+	t.Setenv("CMUX_NO_NOTIFY", "")
+	t.Setenv("CLAUDE_VOICE", "0")
+	if !NotifySilenced() {
+		t.Error("CLAUDE_VOICE=0 → must be silenced")
 	}
 }

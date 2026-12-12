@@ -2,9 +2,9 @@
 // SubagentStart handler.
 // Reads .context/*.jsonl manifest files and injects context into the sub-agent.
 // Resolution order:
-//  1. .context/{agent_type}.jsonl (agent-specific override)
-//  2. .context/default.jsonl (project-wide override)
-//  3. Auto-detect from project structure (zero-config)
+//  1. .context/{agent_type}.jsonl (agent-specific override) → model context
+//  2. .context/default.jsonl (project-wide override) → model context
+//  3. Auto-detect from project structure (zero-config) → operator notice only
 package handlers
 
 import (
@@ -27,7 +27,7 @@ func init() {
 		Matcher:    "",
 		Handler:    contextInjectHandle,
 		Critical:   false,
-		ModuleName: "context_inject",
+		ModuleName: "sessionflow",
 	})
 }
 
@@ -97,7 +97,37 @@ func contextInjectHandle(eventType, _ string, _ map[string]any, rawInput string)
 	}
 
 	header := fmt.Sprintf("[context-inject] Loaded from %s for %s:", source, agentType)
+	if source == ".context/" {
+		return core.MessageToModel(header + "\n\n" + contextText)
+	}
+	// Auto-detect stays a notice: nobody opted in, and up to 8000 chars of
+	// docs/ and rules on every subagent would be a standing token tax.
 	return core.Message(header + "\n\n" + contextText)
+}
+
+// contextInjectResolve returns the real path of p when it stays inside root,
+// otherwise "". Manifests ship with the repo — a third-party clone included —
+// and what they name now reaches the model, so `..` and symlinks out of the
+// project are refused (Join already anchors an absolute path under root).
+func contextInjectResolve(p, root string) string {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return ""
+	}
+	real, err := filepath.EvalSymlinks(filepath.Join(realRoot, p))
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(realRoot, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	// The harness already gives subagents the project CLAUDE.md (Explore and
+	// Plan skip it on purpose); injecting it again only duplicates or undoes that.
+	if rel == "CLAUDE.md" {
+		return ""
+	}
+	return real
 }
 
 func contextInjectFindContextDir(cwd string) string {
@@ -142,9 +172,9 @@ func contextInjectReadJSONL(path string) []map[string]any {
 }
 
 func contextInjectReadFile(path, baseDir string) string {
-	fullPath := path
-	if !filepath.IsAbs(path) {
-		fullPath = filepath.Join(baseDir, path)
+	fullPath := contextInjectResolve(path, baseDir)
+	if fullPath == "" {
+		return ""
 	}
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
@@ -154,9 +184,9 @@ func contextInjectReadFile(path, baseDir string) string {
 }
 
 func contextInjectReadDirectoryMD(path, baseDir string) string {
-	fullPath := path
-	if !filepath.IsAbs(path) {
-		fullPath = filepath.Join(baseDir, path)
+	fullPath := contextInjectResolve(path, baseDir)
+	if fullPath == "" {
+		return ""
 	}
 	entries, err := os.ReadDir(fullPath)
 	if err != nil {
@@ -172,7 +202,12 @@ func contextInjectReadDirectoryMD(path, baseDir string) string {
 
 	var parts []string
 	for _, name := range names {
-		data, err := os.ReadFile(filepath.Join(fullPath, name))
+		// Re-resolve each file: a symlink inside an allowed directory can still point out.
+		file := contextInjectResolve(filepath.Join(path, name), baseDir)
+		if file == "" {
+			continue
+		}
+		data, err := os.ReadFile(file)
 		if err != nil {
 			continue
 		}
@@ -238,21 +273,6 @@ func contextInjectFindProjectRoot(cwd string) string {
 
 func contextInjectAutoDetect(root string) []map[string]any {
 	var entries []map[string]any
-	home, _ := os.UserHomeDir()
-
-	// Project-level CLAUDE.md (skip ~/.claude/CLAUDE.md)
-	claudeMD := filepath.Join(root, "CLAUDE.md")
-	homeClaude := filepath.Join(home, ".claude", "CLAUDE.md")
-	if _, err := os.Stat(claudeMD); err == nil {
-		realClaude, _ := filepath.EvalSymlinks(claudeMD)
-		realHome, _ := filepath.EvalSymlinks(homeClaude)
-		if realClaude != realHome {
-			entries = append(entries, map[string]any{
-				"file":   "CLAUDE.md",
-				"reason": "Project instructions",
-			})
-		}
-	}
 
 	// spec/ or docs/ directories
 	for _, pair := range [][2]string{{"spec", "Specifications"}, {"docs", "Documentation"}} {

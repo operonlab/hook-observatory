@@ -6,12 +6,15 @@
 package handlers
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	neturl "net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,18 +25,49 @@ import (
 )
 
 const (
-	sessionChannelLocalKey        = "change-me-in-production"
 	sessionChannelDebounceSeconds = 60
 	sessionChannelHeartbeatSecs   = 30
 	sessionChannelCtxFreshSecs    = 30
 	sessionChannelInboxFetchSecs  = 2
 	sessionChannelInboxMaxItems   = 6
+	// sessionChannelInboxDeadlineMs bounds the ENTIRE UserPromptSubmit inbox
+	// poll (all topics plus their per-task lookups), not just one HTTP call.
+	// The handler runs Critical (see init below) and therefore has no
+	// dispatcher budget of its own — without this deadline, a hung
+	// session-channel would stall every prompt instead of just this one.
+	sessionChannelInboxDeadlineMs = 1500
 )
+
+// sessionChannelLocalKeyValue resolves the same key source as channel-service:
+// an explicit environment variable first, then its 0600 secret file. The
+// public default credential must never be embedded in the hook binary.
+func sessionChannelLocalKeyValue() string {
+	if v := strings.TrimSpace(os.Getenv("SESSION_CHANNEL_KEY")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".session-channel", "secret.key"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
 
 // sessionChannelBaseURL returns the configured session-channel URL, or the
 // port-registry default (session-channel = 10101). Centralising the lookup
 // keeps the two call sites (inbox poll + async send) in lock-step.
+//
+// SESSION_CHANNEL_URL is checked first — the same override every other
+// session-channel client in this codebase honors (sdk_client, agent-spawn
+// CLI) — which doubles as the seam tests use to point this handler at an
+// httptest server.
 func sessionChannelBaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("SESSION_CHANNEL_URL")); v != "" {
+		return v
+	}
 	if v := core.Cfg().GetService("session_channel_url"); v != "" {
 		return v
 	}
@@ -46,14 +80,28 @@ func sessionChannelBaseURL() string {
 var sessionChannelInboxTopics = []string{"broadcasts", "broadcast", "handoffs", "tasks"}
 
 func init() {
-	for _, ev := range []string{"SessionStart", "PreToolUse", "Stop", "SessionEnd", "UserPromptSubmit"} {
+	for _, ev := range []string{"SessionStart", "PreToolUse", "Stop", "SessionEnd"} {
 		core.Register(ev, core.Entry{
 			Matcher:    "",
 			Handler:    sessionChannelHandle,
 			Critical:   false,
-			ModuleName: "session_channel",
+			ModuleName: "relay",
 		})
 	}
+	// Critical: true — the inbox poll (broadcasts/handoffs/tasks delivery)
+	// only reaches the model if it runs on the prompt it was meant for. As
+	// deferrable it was budget-skipped behind the external memvault recall
+	// handler (5979ms on a live probe) on ~31% of prompts since 09-10 — same
+	// story as task_summary and session_namer's UserPromptSubmit entries.
+	// Bounded by sessionChannelInboxDeadlineMs so a hung session-channel
+	// cannot stall every prompt the way an unbounded Critical handler would
+	// (historical p50/p99/max for this event: 7ms / 41ms / 403ms).
+	core.Register("UserPromptSubmit", core.Entry{
+		Matcher:    "",
+		Handler:    sessionChannelHandle,
+		Critical:   true,
+		ModuleName: "relay",
+	})
 }
 
 func sessionChannelHandle(eventType, _ string, _ map[string]any, rawInput string) core.HookResult {
@@ -121,15 +169,18 @@ func sessionChannelPublishTool(rawInput string) {
 		meta["tool_args_preview"] = preview
 	}
 
+	sessionChannelSendAsync("agents", sessionChannelToolText(toolName, preview), "normal", "tool", meta)
+}
+
+func sessionChannelToolText(toolName, preview string) string {
 	text := toolName
 	if preview != "" {
 		text = toolName + " " + preview
 	}
-	if len(text) > 80 {
-		text = text[:77] + "..."
+	if r := []rune(text); len(r) > 80 {
+		text = string(r[:77]) + "..."
 	}
-
-	sessionChannelSendAsync("agents", text, "normal", "tool", meta)
+	return text
 }
 
 // sessionChannelToolPreview builds a short human-readable summary of a tool
@@ -147,8 +198,8 @@ func sessionChannelToolPreview(toolName string, toolInput any) string {
 			return ""
 		}
 		s = strings.ReplaceAll(s, "\n", " ")
-		if maxLen > 0 && len(s) > maxLen {
-			s = s[:maxLen-1] + "…"
+		if r := []rune(s); maxLen > 0 && len(r) > maxLen {
+			s = string(r[:maxLen-1]) + "…"
 		}
 		return s
 	}
@@ -156,8 +207,8 @@ func sessionChannelToolPreview(toolName string, toolInput any) string {
 		if home, _ := os.UserHomeDir(); home != "" && strings.HasPrefix(s, home) {
 			s = "~" + s[len(home):]
 		}
-		if len(s) > 48 {
-			s = "…" + s[len(s)-47:]
+		if r := []rune(s); len(r) > 48 {
+			s = "…" + string(r[len(r)-47:])
 		}
 		return s
 	}
@@ -230,15 +281,32 @@ func sessionChannelHandleUserPromptSubmit(_ string) core.HookResult {
 
 	baseURL := sessionChannelBaseURL()
 	client := &http.Client{Timeout: time.Duration(sessionChannelInboxFetchSecs) * time.Second}
+	tasks := map[string]map[string]any{} // task_id → task (nil = lookup failed)
+	host := sessionChannelShortHostname()
 
-	for _, topic := range sessionChannelInboxTopics {
+	// Bounds the WHOLE poll (every topic plus every per-task lookup), not
+	// just one HTTP call — see sessionChannelInboxDeadlineMs.
+	ctx, cancel := context.WithTimeout(context.Background(), sessionChannelInboxDeadlineMs*time.Millisecond)
+	defer cancel()
+
+	for i, topic := range sessionChannelInboxTopics {
+		if ctx.Err() != nil {
+			// Deadline already spent (by an earlier topic's fetch, or the
+			// per-task lookups it triggered). The remaining topics keep
+			// whatever cursor they already had — not advanced, not silently
+			// treated as caught-up — and the cut is logged rather than
+			// returning a partial inbox as if it were complete.
+			slog.Warn("session-channel inbox poll deadline exceeded",
+				"event", "UserPromptSubmit", "skipped_topics", sessionChannelInboxTopics[i:])
+			break
+		}
 		since := cursor[topic]
 		if since == "" {
 			// First time: anchor at "now - 1h" so we don't flood with stale messages.
 			anchorMs := time.Now().Add(-1 * time.Hour).UnixMilli()
 			since = fmt.Sprintf("%d-0", anchorMs)
 		}
-		msgs, lastID := sessionChannelFetchSince(client, baseURL, topic, since)
+		msgs, lastID := sessionChannelFetchSince(ctx, client, baseURL, topic, since)
 		if lastID != "" {
 			cursor[topic] = lastID
 		}
@@ -256,6 +324,24 @@ func sessionChannelHandleUserPromptSubmit(_ string) core.HookResult {
 			if topic == "tasks" || topic == "handoffs" {
 				if target, ok := meta["target_pane"].(string); ok && target != "" {
 					if target != myPane && target != mySender {
+						continue
+					}
+				}
+			}
+
+			// FSM task transitions (_meta v2) carry no target, so the filter
+			// above never applied to them and every session saw every task's
+			// create/claim/start/complete. Look the task up and keep only
+			// tasks addressed to this pane or created by this session.
+			if v, _ := meta["v"].(float64); topic == "tasks" && v == 2 {
+				if tid, _ := meta["task_id"].(string); tid != "" {
+					task, seen := tasks[tid]
+					if !seen {
+						task = sessionChannelFetchTask(ctx, client, baseURL, tid)
+						tasks[tid] = task
+					}
+					// Lookup failed → keep it: an unexplained line beats a silently dropped one.
+					if task != nil && !sessionChannelTaskEventVisible(task, myPane, mySender, host) {
 						continue
 					}
 				}
@@ -305,14 +391,70 @@ func sessionChannelHandleUserPromptSubmit(_ string) core.HookResult {
 	return core.TextResult(b.String())
 }
 
-func sessionChannelFetchSince(client *http.Client, baseURL, topic, since string) ([]map[string]any, string) {
+// sessionChannelTaskEventVisible reports whether a task's FSM events belong in
+// this session's inbox: the task was created by this session, or its delivery
+// target is this pane (bare `%N`, `pane-N`, or host-qualified `host:%N`).
+func sessionChannelTaskEventVisible(task map[string]any, myPane, mySender, host string) bool {
+	if by, _ := task["created_by"].(string); by != "" && by == mySender {
+		return true
+	}
+	target, _ := task["target"].(string)
+	if target == "" || myPane == "" {
+		return false
+	}
+	return target == myPane || target == mySender || (host != "" && target == host+":"+myPane)
+}
+
+// sessionChannelFetchTask GETs one task; nil means it could not be read.
+func sessionChannelFetchTask(ctx context.Context, client *http.Client, baseURL, id string) map[string]any {
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/api/tasks/%s", baseURL, neturl.PathEscape(id)), nil)
+	if err != nil {
+		return nil
+	}
+	key := sessionChannelLocalKeyValue()
+	if key == "" {
+		return nil
+	}
+	req.Header.Set("X-Local-Key", key)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	var task map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&task); err != nil {
+		return nil
+	}
+	return task
+}
+
+// sessionChannelShortHostname mirrors session-channel's `hostname -s`, which
+// qualifies bare-pane task targets as `host:%N`.
+func sessionChannelShortHostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	short, _, _ := strings.Cut(h, ".")
+	return short
+}
+
+func sessionChannelFetchSince(ctx context.Context, client *http.Client, baseURL, topic, since string) ([]map[string]any, string) {
 	url := fmt.Sprintf("%s/api/messages/%s?since=%s&count=20",
 		baseURL, topic, since)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, ""
 	}
-	req.Header.Set("X-Local-Key", sessionChannelLocalKey)
+	key := sessionChannelLocalKeyValue()
+	if key == "" {
+		return nil, ""
+	}
+	req.Header.Set("X-Local-Key", key)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, ""
@@ -363,12 +505,15 @@ func sessionChannelMsgAgeStr(m map[string]any) string {
 	return fmt.Sprintf("%dh ago", int(age.Hours()))
 }
 
+// Heartbeat text is cut by character, never by byte: a byte cut splits a
+// multi-byte character, and the JSON encoder then sends U+FFFD in its place.
 func sessionChannelTrunc(s string, n int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(r[:n]) + "…"
 }
 
 func sessionChannelCursorPath() string {
@@ -491,49 +636,80 @@ func sessionChannelReadCtxBridge() map[string]any {
 	return out
 }
 
+// sessionChannelGitBranch resolves the branch short name for cwd by reading
+// HEAD directly, without spawning git. It walks upward from cwd to the first
+// `.git` entry (directory, or a `gitdir:` file for worktrees and submodules)
+// and parses `<gitdir>/HEAD`. A non-symbolic HEAD (a bare SHA) yields
+// "detached"; a ref outside refs/heads/ yields the ref with its leading
+// "refs/" removed.
 func sessionChannelGitBranch(cwd string) string {
 	if cwd == "" {
 		return ""
 	}
-	// Resolve git path explicitly — hook env's PATH may be sparse.
-	gitPath, err := exec.LookPath("git")
+	dir, err := filepath.Abs(cwd)
 	if err != nil {
-		// Common macOS / Linux locations.
-		for _, p := range []string{"/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"} {
-			if _, statErr := os.Stat(p); statErr == nil {
-				gitPath = p
-				break
-			}
-		}
-		if gitPath == "" {
-			return ""
-		}
-	}
-	// Let git walk upward to find .git — handles monorepo subdirs.
-	cmd := exec.Command(gitPath, "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD")
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
-	done := make(chan struct{})
-	var out []byte
-	var runErr error
-	go func() {
-		out, runErr = cmd.Output()
-		close(done)
-	}()
-	select {
-	case <-done:
-		if runErr != nil {
-			// non-git directory or detached HEAD
-			return ""
-		}
-		branch := strings.TrimSpace(string(out))
-		if branch == "HEAD" {
-			return "detached"
-		}
-		return branch
-	case <-time.After(1500 * time.Millisecond):
-		_ = cmd.Process.Kill()
 		return ""
 	}
+	gitDir := ""
+	for {
+		candidate := filepath.Join(dir, ".git")
+		if info, statErr := os.Stat(candidate); statErr == nil {
+			if info.IsDir() {
+				gitDir = candidate
+			} else {
+				gitDir = sessionChannelResolveGitFile(candidate, dir)
+			}
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+	if gitDir == "" {
+		return ""
+	}
+	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	content := strings.TrimSpace(string(head))
+	ref, symbolic := strings.CutPrefix(content, "ref:")
+	if !symbolic {
+		return "detached"
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if short, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+		return short
+	}
+	return strings.TrimPrefix(ref, "refs/")
+}
+
+// sessionChannelResolveGitFile parses a `.git` file of the form
+// `gitdir: <path>`. A relative path is taken relative to the directory that
+// holds the `.git` file. Returns "" if the file is not a gitdir pointer.
+func sessionChannelResolveGitFile(gitFile, parentDir string) string {
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	target, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return ""
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(parentDir, target)
+	}
+	return target
 }
 
 func sessionChannelCollectMeta(rawInput string) map[string]any {
@@ -579,6 +755,10 @@ func sessionChannelCollectMeta(rawInput string) map[string]any {
 
 func sessionChannelPublishSnapshot(tag, rawInput string) {
 	meta := sessionChannelCollectMeta(rawInput)
+	sessionChannelSendAsync("agents", sessionChannelSnapshotText(meta, tag), "normal", tag, meta)
+}
+
+func sessionChannelSnapshotText(meta map[string]any, tag string) string {
 	bits := []string{}
 	cli, _ := meta["cli"].(string)
 	role, _ := meta["role"].(string)
@@ -592,8 +772,8 @@ func sessionChannelPublishSnapshot(tag, rawInput string) {
 		bits = append(bits, fmt.Sprintf("ctx %.0f%%", pct))
 	}
 	if t, ok := meta["task"].(string); ok && t != "" {
-		if len(t) > 48 {
-			t = t[:48]
+		if r := []rune(t); len(r) > 48 {
+			t = string(r[:48])
 		}
 		bits = append(bits, t)
 	}
@@ -601,7 +781,7 @@ func sessionChannelPublishSnapshot(tag, rawInput string) {
 	if text == "" {
 		text = fmt.Sprintf("%s %s", cli, tag)
 	}
-	sessionChannelSendAsync("agents", text, "normal", tag, meta)
+	return text
 }
 
 func strDefault(s, fallback string) string {
@@ -638,6 +818,10 @@ func sessionChannelPaneID() string {
 	return strings.ReplaceAll(pane, "%", "pane-")
 }
 
+// sessionChannelSendAsync posts one message to session-channel in-process.
+// It sends synchronously and is bounded to 300ms overall. Failures (connect
+// error, timeout, HTTP status >= 400) are logged as a warning and dropped:
+// no retry, no fallback.
 func sessionChannelSendAsync(topic, text, priority, tag string, meta map[string]any) {
 	baseURL := sessionChannelBaseURL()
 
@@ -658,15 +842,29 @@ func sessionChannelSendAsync(topic, text, priority, tag string, meta map[string]
 	if err != nil {
 		return
 	}
+	key := sessionChannelLocalKeyValue()
+	if key == "" {
+		return
+	}
 
-	url := baseURL + "/api/messages"
-	_ = core.RunBackground([]string{
-		"curl", "-s", "-o", "/dev/null", "-m", "2",
-		"-X", "POST", url,
-		"-H", "Content-Type: application/json",
-		"-H", fmt.Sprintf("x-local-key: %s", sessionChannelLocalKey),
-		"-d", string(bodyJSON),
-	}, "")
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/messages", bytes.NewReader(bodyJSON))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-local-key", key)
+
+	client := &http.Client{Timeout: 300 * time.Millisecond}
+	resp, err := client.Do(req)
+	if err != nil {
+		slog.Warn("session-channel send failed", "topic", topic, "tag", tag, "err", err)
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 400 {
+		slog.Warn("session-channel send failed", "topic", topic, "tag", tag, "status", resp.StatusCode)
+	}
 }
 
 func sessionChannelReadTaskState() string {

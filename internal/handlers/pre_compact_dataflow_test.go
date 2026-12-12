@@ -98,8 +98,9 @@ func TestPreCompactDataflow_DifferentSessionsIsolated(t *testing.T) {
 }
 
 // TestPreCompactDataflow_HintMessageContract verifies the full dispatch→output
-// pipeline: the handler must return valid JSON with a non-empty "message" field
-// that references "PreCompact" (the hint injected into Claude's context).
+// pipeline: the handler must return valid JSON with a non-empty "systemMessage"
+// field that references "PreCompact" (the hint shown to the operator — PreCompact
+// has no hookSpecificOutput schema, so there is no context-injection path here).
 func TestPreCompactDataflow_HintMessageContract(t *testing.T) {
 	_, cleanup := setupPreCompactHome(t)
 	defer cleanup()
@@ -115,9 +116,9 @@ func TestPreCompactDataflow_HintMessageContract(t *testing.T) {
 		t.Fatalf("dispatcher output not valid JSON: %v\nraw=%s", err, result)
 	}
 
-	msg, _ := out["message"].(string)
+	msg, _ := out["systemMessage"].(string)
 	if msg == "" {
-		t.Errorf("expected non-empty message field, got: %s", result)
+		t.Errorf("expected non-empty systemMessage field, got: %s", result)
 	}
 	if !strings.Contains(msg, "PreCompact") {
 		t.Errorf("message must reference 'PreCompact', got: %q", msg)

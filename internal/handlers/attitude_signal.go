@@ -23,7 +23,7 @@ func init() {
 		Matcher:    "",
 		Handler:    attitudeSignalHandle,
 		Critical:   false,
-		ModuleName: "attitude_signal",
+		ModuleName: "distill",
 	}
 	core.Register("Notification", entry)
 	core.Register("SessionEnd", entry)

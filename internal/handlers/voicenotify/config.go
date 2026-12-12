@@ -28,7 +28,7 @@ import (
 // never existed on this station — it was inherited verbatim from
 // voice_notify.py, where every request silently 404'd and fell through to the
 // edge-tts branch. The Go port now actually exercises the station so
-// operators can swap engines centrally (apple / qwen3-tts / kokoro / ...).
+// operators can swap engines centrally (apple / qwen3-tts / ...).
 var (
 	TTSURL       = envOr("CLAUDE_TTS_URL", portregistry.URL("tts", "/synthesize", 10201))
 	TTSEngine    = envOr("CLAUDE_TTS_ENGINE", "edge")
@@ -92,25 +92,25 @@ var NumCN = []string{"零", "一", "二", "三", "四", "五", "六", "七", "�
 
 // TeammateTypes are agent/subagent types that should never trigger Stop TTS.
 var TeammateTypes = map[string]bool{
-	"Plan":               true,
-	"Explore":            true,
-	"Code":               true,
-	"Debug":              true,
-	"Review":             true,
-	"worker":             true,
-	"explorer":           true,
-	"reviewer":           true,
-	"designer":           true,
-	"foreman":            true,
-	"researcher":         true,
-	"browser":            true,
-	"media":              true,
-	"codex-dispatcher":   true,
-	"gemini-dispatcher":  true,
-	"copilot-dispatcher": true,
-	"writer":             true,
-	"statusline-setup":   true,
-	"claude-code-guide":  true,
+	"Plan":                   true,
+	"Explore":                true,
+	"Code":                   true,
+	"Debug":                  true,
+	"Review":                 true,
+	"worker":                 true,
+	"explorer":               true,
+	"reviewer":               true,
+	"designer":               true,
+	"foreman":                true,
+	"researcher":             true,
+	"browser":                true,
+	"media":                  true,
+	"codex-dispatcher":       true,
+	"antigravity-dispatcher": true,
+	"copilot-dispatcher":     true,
+	"writer":                 true,
+	"statusline-setup":       true,
+	"claude-code-guide":      true,
 	"audit-context-building:function-analyzer": true,
 	"chaos-engineer":  true,
 	"general-purpose": true,

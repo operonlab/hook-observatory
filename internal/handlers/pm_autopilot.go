@@ -27,13 +27,28 @@ func init() {
 	core.Register("Stop", entry)
 }
 
-const (
-	pmStateFile     = "/tmp/pm-autopilot-state.json"
-	pmMaxSyncIssues = 3
+const pmMaxSyncIssues = 3
+
+// pmStateMaxAge bounds how long a kept list may still name a candidate: a list
+// kept through failed listings can hold an issue closed since.
+const pmStateMaxAge = 24 * time.Hour
+
+// Replaced in tests.
+var (
+	pmStateFile       = "/tmp/pm-autopilot-state.json"
+	pmRunGH           = clients.RunGH
+	pmRunGHBackground = clients.RunGHBackground
 )
 
-var pmIssueRe = regexp.MustCompile(`(?:Closes|Fixes|Refs|Part of)\s+#(\d+)|(?:^|[^\w])#(\d+)\b`)
-var pmBranchIssueRe = regexp.MustCompile(`#(\d+)`)
+const pmAIDisclosure = "\n\n> *本留言由 AI 於自動 triage/sync 產生。*"
+
+var (
+	pmIssueRe       = regexp.MustCompile(`(?:Closes|Fixes|Refs|Part of)\s+#(\d+)|(?:^|[^\w])#(\d+)\b`)
+	pmBranchIssueRe = regexp.MustCompile(`#(\d+)`)
+	pmGitCommitRe   = regexp.MustCompile(`\bgit(?:\s+-[Cc]\s+(?:"[^"]+"|'[^']+'|\S+))*\s+commit\b`)
+	pmGitDashCRe    = regexp.MustCompile(`\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
+	pmLeadingCdRe   = regexp.MustCompile(`^\s*cd\s+(?:"([^"]+)"|'([^']+)'|([^;&\s]+))\s*(?:&&|;)`)
+)
 
 func pmRepo() string {
 	// Prefer env var (easy override in tests)
@@ -83,7 +98,7 @@ func pmRepo() string {
 	return ""
 }
 
-func pmAutopilotHandle(eventType, toolName string, toolInput map[string]any, _ string) core.HookResult {
+func pmAutopilotHandle(eventType, toolName string, toolInput map[string]any, rawInput string) core.HookResult {
 	repo := pmRepo()
 	if repo == "" {
 		return core.Allow()
@@ -93,10 +108,10 @@ func pmAutopilotHandle(eventType, toolName string, toolInput map[string]any, _ s
 		return pmSessionStart(repo)
 	case "PostToolUse":
 		if toolName == "Bash" {
-			return pmPostBash(toolInput, repo)
+			return pmPostBash(toolInput, repo, rawInput)
 		}
 	case "Stop":
-		return pmOnStop()
+		return pmOnStop(pmLoadState(), noticeSessionID(rawInput))
 	}
 	return core.Allow()
 }
@@ -106,18 +121,22 @@ func pmAutopilotHandle(eventType, toolName string, toolInput map[string]any, _ s
 // ---------------------------------------------------------------------------
 
 func pmSessionStart(repo string) core.HookResult {
-	out, err := clients.RunGH([]string{
+	out, err := pmRunGH([]string{
 		"issue", "list", "--state", "open",
 		"--json", "number,title,labels",
 		"--limit", "20", "--repo", repo,
 	})
-	if err != nil {
-		pmSaveState(map[string]any{"issues": []any{}, "in_progress": []any{}, "ready": []any{}})
-		return core.Allow()
-	}
-
+	// A failed or unreadable listing says nothing about the issues: keep the last
+	// state, and say so. Writing it as empty told every session's Stop there was
+	// no candidate, and each named it again once the listing came back.
 	var issues []map[string]any
-	if err := json.Unmarshal([]byte(out), &issues); err != nil || len(issues) == 0 {
+	if err == nil {
+		err = json.Unmarshal([]byte(out), &issues)
+	}
+	if err != nil {
+		return pmListingFailedNotice(pmLoadState(), time.Now())
+	}
+	if len(issues) == 0 {
 		pmSaveState(map[string]any{"issues": []any{}, "in_progress": []any{}, "ready": []any{}})
 		return core.Allow()
 	}
@@ -264,10 +283,10 @@ func pmBranchContext(repo string) string {
 // B. PostToolUse/Bash
 // ---------------------------------------------------------------------------
 
-func pmPostBash(toolInput map[string]any, repo string) core.HookResult {
+func pmPostBash(toolInput map[string]any, repo, rawInput string) core.HookResult {
 	command, _ := toolInput["command"].(string)
-	if strings.Contains(command, "git commit") {
-		return pmHandleCommit(repo)
+	if strings.Contains(command, "git commit") || pmGitCommitRe.MatchString(command) {
+		return pmHandleCommit(repo, pmCommitDir(command, rawInput))
 	}
 	if strings.Contains(command, "git merge") {
 		return pmHandleMerge(command, repo)
@@ -278,10 +297,117 @@ func pmPostBash(toolInput map[string]any, repo string) core.HookResult {
 	return core.Allow()
 }
 
-func pmHandleCommit(repo string) core.HookResult {
-	logR := core.RunCmd([]string{"git", "log", "-1", "--format=%h%n%s"}, "", 3*time.Second, "")
-	if logR == nil || logR.ExitCode != 0 {
+func pmCommitDir(command string, rawInput string) string {
+	// Only a -C on the commit invocation itself counts: in
+	// `git -C a status && git commit`, the commit does not run in a.
+	scope := command
+	if loc := pmGitCommitRe.FindStringIndex(command); loc != nil {
+		scope = command[loc[0]:loc[1]]
+	}
+	if m := pmGitDashCRe.FindStringSubmatch(scope); m != nil {
+		for _, g := range m[1:] {
+			if g != "" {
+				return g
+			}
+		}
+	}
+	if m := pmLeadingCdRe.FindStringSubmatch(command); m != nil {
+		for _, g := range m[1:] {
+			if g != "" {
+				return g
+			}
+		}
+	}
+	if rawInput != "" {
+		var payload struct {
+			Cwd string `json:"cwd"`
+		}
+		if json.Unmarshal([]byte(rawInput), &payload) == nil && payload.Cwd != "" {
+			return payload.Cwd
+		}
+	}
+	return ""
+}
+
+func pmParseGitHubRepo(url string) string {
+	u := strings.TrimSpace(url)
+	var rest string
+	switch {
+	case strings.HasPrefix(u, "https://github.com/"):
+		rest = strings.TrimPrefix(u, "https://github.com/")
+	case strings.HasPrefix(u, "git@github.com:"):
+		rest = strings.TrimPrefix(u, "git@github.com:")
+	case strings.HasPrefix(u, "ssh://git@github.com/"):
+		rest = strings.TrimPrefix(u, "ssh://git@github.com/")
+	default:
+		return ""
+	}
+	rest = strings.TrimSuffix(rest, ".git")
+	if strings.ContainsAny(rest, " \t\r\n") {
+		return ""
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return parts[0] + "/" + parts[1]
+}
+
+// Per git call. pmHandleCommit makes up to five in sequence and a running
+// deferrable handler is not cut off by the dispatcher budget, so this is the
+// latency bound; it stays short, and a call that hits it is reported instead.
+var pmGitTimeout = 3 * time.Second
+
+// pmRemoteRepo returns dir's origin as owner/repo, and whether git ran out of
+// time answering: a timeout must not read as "no origin".
+func pmRemoteRepo(dir string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	r := core.RunCmd([]string{"git", "-C", dir, "remote", "get-url", "origin"}, "", pmGitTimeout, "")
+	if r == nil || r.ExitCode != 0 {
+		return "", r != nil && r.TimedOut
+	}
+	return pmParseGitHubRepo(strings.TrimSpace(r.Stdout)), false
+}
+
+func pmHandleCommit(repo, dir string) core.HookResult {
+	// git steps that ran out of time. Without this a stalled host skips the
+	// sync with the same silent Allow as a repo PM does not track.
+	var slow []string
+	timedOut := func(step string, r *core.CmdResult) {
+		if r != nil && r.TimedOut {
+			slow = append(slow, step)
+		}
+	}
+	// An alert only where a sync was certainly due and did not happen. Where a
+	// timeout hid whether one was due at all, say that it could not tell.
+	report := func(level core.Level, head string) core.HookResult {
+		if len(slow) == 0 {
+			return core.Allow()
+		}
+		return core.Notice{
+			Tag:    "pm-autopilot",
+			Level:  level,
+			Head:   head,
+			Detail: "git 逾時：" + strings.Join(slow, ", "),
+		}.Result()
+	}
+
+	remote, remoteSlow := pmRemoteRepo(dir)
+	if remoteSlow {
+		// Could be any repo; most commits are not in the one PM tracks.
+		slow = append(slow, "remote get-url")
+		return report(core.LevelInfo, "查不到這個 repo 的 origin，沒做 issue 同步")
+	}
+	if remote == "" || !strings.EqualFold(remote, repo) {
 		return core.Allow()
+	}
+
+	logR := core.RunCmd([]string{"git", "log", "-1", "--format=%h%n%s"}, "", pmGitTimeout, dir)
+	timedOut("log", logR)
+	if logR == nil || logR.ExitCode != 0 {
+		return report(core.LevelAlert, "commit 沒同步到 issue")
 	}
 	logLines := strings.SplitN(strings.TrimSpace(logR.Stdout), "\n", 2)
 	if len(logLines) < 2 {
@@ -290,13 +416,15 @@ func pmHandleCommit(repo string) core.HookResult {
 	commitHash := logLines[0]
 	commitSubject := logLines[1]
 
-	fullMsgR := core.RunCmd([]string{"git", "log", "-1", "--format=%s%n%b"}, "", 3*time.Second, "")
+	fullMsgR := core.RunCmd([]string{"git", "log", "-1", "--format=%s%n%b"}, "", pmGitTimeout, dir)
+	timedOut("log body", fullMsgR)
 	fullMsg := commitSubject
-	if fullMsgR != nil {
+	if fullMsgR != nil && fullMsgR.ExitCode == 0 {
 		fullMsg = strings.TrimSpace(fullMsgR.Stdout)
 	}
 
-	branchR := core.RunCmd([]string{"git", "branch", "--show-current"}, "", 3*time.Second, "")
+	branchR := core.RunCmd([]string{"git", "branch", "--show-current"}, "", pmGitTimeout, dir)
+	timedOut("branch", branchR)
 	branch := ""
 	if branchR != nil && branchR.ExitCode == 0 {
 		branch = strings.TrimSpace(branchR.Stdout)
@@ -304,7 +432,9 @@ func pmHandleCommit(repo string) core.HookResult {
 
 	issueNums := pmExtractIssues(fullMsg, branch)
 	if len(issueNums) == 0 {
-		return core.Allow()
+		// Usually a commit that names no issue; a timeout only means a
+		// reference in the body or branch may have been missed.
+		return report(core.LevelInfo, "讀不到完整的 commit 訊息或分支，可能漏同步 issue")
 	}
 
 	// Cap to MAX_SYNC_ISSUES
@@ -312,7 +442,8 @@ func pmHandleCommit(repo string) core.HookResult {
 
 	// Diff stat for comment body
 	diffStat := ""
-	diffR := core.RunCmd([]string{"git", "diff", "--stat", "HEAD~1..HEAD"}, "", 3*time.Second, "")
+	diffR := core.RunCmd([]string{"git", "diff", "--stat", "HEAD~1..HEAD"}, "", pmGitTimeout, dir)
+	timedOut("diff --stat", diffR)
 	if diffR != nil && diffR.ExitCode == 0 {
 		statLines := strings.Split(strings.TrimSpace(diffR.Stdout), "\n")
 		if len(statLines) > 0 {
@@ -342,7 +473,8 @@ func pmHandleCommit(repo string) core.HookResult {
 		if diffStat != "" {
 			body += "\n" + diffStat
 		}
-		clients.RunGHBackground([]string{
+		body += pmAIDisclosure
+		pmRunGHBackground([]string{
 			"issue", "comment", num, "--repo", repo, "--body", body,
 		})
 	}
@@ -355,7 +487,18 @@ func pmHandleCommit(repo string) core.HookResult {
 	if len(issueNums) > pmMaxSyncIssues {
 		extra = fmt.Sprintf(" (+%d skipped)", len(issueNums)-pmMaxSyncIssues)
 	}
-	return core.Message(fmt.Sprintf("Syncing commit %s to %s%s", commitHash, strings.Join(labels, ", "), extra))
+	if len(slow) > 0 {
+		// Synced, but from less than git would have said: a body or branch
+		// reference may be missing, or the comment lacks its diff stat.
+		extra += " git 逾時：" + strings.Join(slow, ", ")
+	}
+	return core.Notice{
+		Tag:    "pm-autopilot",
+		Level:  core.LevelInfo,
+		Scope:  commitHash,
+		Head:   "同步到 " + strings.Join(labels, ", "),
+		Detail: strings.TrimSpace(extra),
+	}.Result()
 }
 
 func pmHandleMerge(command, repo string) core.HookResult {
@@ -393,10 +536,14 @@ func pmHandleMerge(command, repo string) core.HookResult {
 	}
 	if data["state"] == "OPEN" {
 		title, _ := data["title"].(string)
-		return core.Message(fmt.Sprintf(
-			"Merge detected for #%s (%s). Issue is still OPEN — consider closing it with: `gh issue close %s --repo %s`",
-			issueNum, title, issueNum, repo,
-		))
+		return core.Notice{
+			Tag:    "pm-autopilot",
+			Level:  core.LevelInfo,
+			Scope:  "#" + issueNum,
+			Head:   "已 merge 但 issue 仍 OPEN",
+			Detail: title,
+			Action: fmt.Sprintf("gh issue close %s --repo %s", issueNum, repo),
+		}.Result()
 	}
 	return core.Allow()
 }
@@ -419,7 +566,12 @@ func pmHandleWorktreeRemove(command, repo string) core.HookResult {
 		return core.Allow()
 	}
 	if data["state"] == "OPEN" {
-		return core.Message(fmt.Sprintf("Worktree removed but #%s is still OPEN. Forgot to close it?", issueNum))
+		return core.Notice{
+			Tag:   "pm-autopilot",
+			Level: core.LevelInfo,
+			Scope: "#" + issueNum,
+			Head:  "worktree 已移除但 issue 仍 OPEN",
+		}.Result()
 	}
 	return core.Allow()
 }
@@ -428,10 +580,31 @@ func pmHandleWorktreeRemove(command, repo string) core.HookResult {
 // C. Stop
 // ---------------------------------------------------------------------------
 
-func pmOnStop() core.HookResult {
-	state := pmLoadState()
-	if state == nil {
+// pmOnStop names the next ready issue while none is in progress. Stop fires every
+// turn, so the line is shown once per session and again only when the candidate
+// changes.
+func pmOnStop(state map[string]any, session string) core.HookResult {
+	if state == nil || pmStateStale(state, time.Now()) {
+		// Unreadable or too old is not "no candidate": any session's SessionStart
+		// rewrites the file, and a read caught mid-write cleared the record, so
+		// the next turn named the same issue again.
 		return core.Allow()
+	}
+	notice, ok := pmNextIssueNotice(state)
+	if !ok {
+		// Recorded as cleared, so the same candidate coming back is named again.
+		core.FirstInSession("pm-autopilot-next", session, "")
+		return core.Allow()
+	}
+	if !core.FirstInSession("pm-autopilot-next", session, notice.Render()) {
+		return core.Allow()
+	}
+	return notice.Result()
+}
+
+func pmNextIssueNotice(state map[string]any) (core.Notice, bool) {
+	if state == nil {
+		return core.Notice{}, false
 	}
 	inProgress, _ := state["in_progress"].([]any)
 	ready, _ := state["ready"].([]any)
@@ -448,10 +621,15 @@ func pmOnStop() core.HookResult {
 		nextNum, _ := ready[0].(float64)
 		if issue, ok := issueMap[nextNum]; ok {
 			title, _ := issue["title"].(string)
-			return core.Message(fmt.Sprintf("No in-progress issues. Next candidate: #%d %s", int(nextNum), title))
+			return core.Notice{
+				Tag:    "pm-autopilot",
+				Level:  core.LevelInfo,
+				Head:   "沒有進行中的 issue",
+				Detail: fmt.Sprintf("下一個候選：#%d %s", int(nextNum), title),
+			}, true
 		}
 	}
-	return core.Allow()
+	return core.Notice{}, false
 }
 
 // ---------------------------------------------------------------------------
@@ -543,9 +721,39 @@ func pmLoadState() map[string]any {
 }
 
 func pmSaveState(data map[string]any) {
+	data["updated_at"] = time.Now().UTC().Format(time.RFC3339)
 	b, err := json.Marshal(data)
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(pmStateFile, b, 0o644)
+	// Renamed over rather than rewritten in place: a Stop reading the file mid-
+	// write saw half a document.
+	tmp := fmt.Sprintf("%s.%d.tmp", pmStateFile, os.Getpid())
+	if os.WriteFile(tmp, b, 0o644) == nil && os.Rename(tmp, pmStateFile) != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+// pmStateStale reports whether the list is too old to name a candidate from,
+// or of unknown age.
+func pmStateStale(state map[string]any, now time.Time) bool {
+	raw, _ := state["updated_at"].(string)
+	at, err := time.Parse(time.RFC3339, raw)
+	return err != nil || now.Sub(at) > pmStateMaxAge
+}
+
+// pmListingFailedNotice says the issue list could not be read, and what the
+// Stop nudge is going on instead.
+func pmListingFailedNotice(state map[string]any, now time.Time) core.HookResult {
+	notice := core.Notice{Tag: "pm-autopilot", Level: core.LevelInfo, Head: "GitHub issue 清單查不到（gh 失敗）"}
+	switch {
+	case state == nil:
+		notice.Detail = "沒有先前的清單，Stop 不提示候選"
+	case pmStateStale(state, now):
+		notice.Detail = "先前的清單太舊，Stop 不提示候選"
+	default:
+		at, _ := time.Parse(time.RFC3339, state["updated_at"].(string))
+		notice.Detail = "沿用 " + at.Local().Format("01-02 15:04") + " 的清單"
+	}
+	return notice.Result()
 }

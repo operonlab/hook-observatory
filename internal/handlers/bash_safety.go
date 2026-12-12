@@ -15,7 +15,8 @@ func init() {
 		Matcher:    "Bash",
 		Handler:    bashSafetyHandle,
 		Critical:   true,
-		ModuleName: "bash_safety",
+		Parallel:   true, // audit2 2026-12-10: reads input; pnpm probe cached behind sync.Once
+		ModuleName: "safety",
 	})
 }
 
@@ -68,11 +69,44 @@ var (
 	reBareYarn       = regexp.MustCompile(`^\s*yarn\s*$`)
 	reDockerPriv     = regexp.MustCompile(`\bdocker\s+run\b.*--privileged\b`)
 	reGhRepoDelete   = regexp.MustCompile(`\bgh\s+repo\s+delete\b`)
+
+	// tmux kill-server without -L/-S resolves to the default socket (or the
+	// inherited $TMUX, which in an agent pane IS the live server). PATH-shim
+	// indirection is invisible here, so require the socket flag literally
+	// (2026-07-11 incident: shim fallthrough killed the live server + 4 sessions).
+	reTmuxKillServer = regexp.MustCompile(`\btmux\b([^\n]*?)\bkill-server\b`)
+	reTmuxSocketFlag = regexp.MustCompile(`(?:^|\s)-[LS]\S*`)
+
+	// Automation on the owner's own /Applications/Google Chrome.app registers
+	// as com.google.Chrome; an orphaned headless copy then swallows every Dock
+	// click and the owner's Chrome will not open (2026-09-27: three days, and a
+	// warn-only hook was read and overridden the same evening). `chrome` only —
+	// chromium / chrome-beta carry their own bundle ids.
+	rePlaywrightCLI   = regexp.MustCompile(`(?:^|[^\w.-])(?:playwright-cli|@playwright/cli)(?:[^\w-]|$)`)
+	reRealChromeFlag  = regexp.MustCompile(`(?:--browser[=\s]+|\bPLAYWRIGHT_MCP_BROWSER=)["']?chrome["']?(?:[\s;&|)]|$)`)
+	reRealChromeBin   = regexp.MustCompile(`/Applications/Google(?:\\ | )Chrome\.app/Contents/MacOS/Google(?:\\ | )Chrome`)
+	reAutomationFlags = regexp.MustCompile(`--(?:headless|remote-debugging-port|remote-debugging-pipe)\b`)
 )
+
+const realChromeHint = " — it runs the owner's own Google Chrome.app, which then will not open for them. " +
+	"Need a real-Chrome identity (Google / YouTube login)? Use the independent clone: " +
+	"PLAYWRIGHT_MCP_CONFIG=$HOME/.playwright-profiles/automation-chrome.config.json playwright-cli -s=<s> open <url> " +
+	"(set on `open`; the env var overrides --config). Otherwise drop the flag — the default is Chrome for Testing."
 
 func checkCommand(full string) string {
 	if reSleepSSH.MatchString(full) {
-		return "sleep + ssh polling — use Fleet dispatch with push callback"
+		return "sleep + ssh polling — dispatch with `fleet dispatch` instead; fleet itself watches the task and `fleet status <id>` reports it"
+	}
+
+	// Whole-command, not per segment: `export PLAYWRIGHT_MCP_BROWSER=chrome;
+	// playwright-cli open` and `C="/Applications/.../Google Chrome"; "$C"
+	// --headless` put the two halves in different segments.
+	if rePlaywrightCLI.MatchString(full) && reRealChromeFlag.MatchString(full) {
+		return "playwright-cli with the chrome channel" + realChromeHint
+	}
+	if reRealChromeBin.MatchString(full) && reAutomationFlags.MatchString(full) {
+		return "headless / remote-debugging launch of /Applications/Google Chrome.app" + realChromeHint +
+			" For a raw launch use $AUTOMATION_CHROME."
 	}
 
 	for _, seg := range splitCommands(full) {
@@ -163,6 +197,11 @@ func checkSegment(cmd string) string {
 	if reGhRepoDelete.MatchString(cmd) {
 		return "gh repo delete"
 	}
+	if m := reTmuxKillServer.FindStringSubmatch(cmd); m != nil {
+		if !reTmuxSocketFlag.MatchString(m[1]) {
+			return "bare tmux kill-server (no -L/-S) — targets the live default server; use tmux -L <test-socket> kill-server"
+		}
+	}
 	return ""
 }
 
@@ -185,34 +224,57 @@ func checkRm(args string) string {
 		return ""
 	}
 
+	// $HOME is taken as the environment gives it; a trailing or doubled slash
+	// there would otherwise make every comparison below miss.
 	home, _ := os.UserHomeDir()
+	if home != "" {
+		home = filepath.Clean(home)
+	}
 	projectRoot := expandUser(core.Cfg().GetPath("project_root"))
+	if projectRoot != "" {
+		projectRoot = filepath.Clean(projectRoot)
+	}
 
 	for _, tok := range strings.Fields(args) {
 		if strings.HasPrefix(tok, "-") {
 			continue
 		}
 		tok = strings.Trim(tok, `"'`)
-		expanded := expandUser(tok)
+		expanded := filepath.Clean(expandUser(tok))
 
 		switch tok {
 		case "/", "*", ".", "..", "/*", "~/*":
 			return "rm recursive+force on critical path: " + tok
 		}
-		if strings.TrimRight(expanded, "/") == home {
+		if expanded == home {
 			return "rm recursive+force on home directory"
 		}
-		if projectRoot != "" && strings.TrimRight(expanded, "/") == projectRoot {
+		if projectRoot != "" && expanded == projectRoot {
 			return "rm recursive+force on project root directory"
 		}
-		if strings.HasPrefix(expanded, home+"/") {
-			rel := strings.TrimRight(expanded[len(home)+1:], "/")
+		if filepath.IsAbs(expanded) && pathContains(expanded, home) {
+			return "rm recursive+force on a parent of the home directory: " + expanded
+		}
+		if pathContains(home, expanded) {
+			rel := strings.TrimPrefix(expanded[len(home):], "/")
 			if !strings.Contains(rel, "/") {
 				return "rm recursive+force on home-level directory: ~/" + rel
 			}
 		}
 	}
 	return ""
+}
+
+// pathContains reports whether p lies strictly inside dir. Both are cleaned
+// paths; "/" contains every other absolute path, which "dir+/" would miss.
+func pathContains(dir, p string) bool {
+	if dir == p {
+		return false
+	}
+	if dir == "/" {
+		return strings.HasPrefix(p, "/")
+	}
+	return strings.HasPrefix(p, dir+"/")
 }
 
 // splitCommands splits on ;, &&, ||, | while respecting quoted strings.
@@ -302,12 +364,31 @@ func hasPnpmLock() bool {
 	return pnpmHas
 }
 
+// expandUser resolves the forms of "home directory" that a shell would expand
+// before rm ever sees them. Recognising only `~` left `rm -rf $HOME` reading as
+// a literal path that matches nothing on the denylist, so it was allowed while
+// the shell went on to expand it for real (measured 2026-08-21).
+//
+// ponytail: string-shape matching, upgrade to resolving the actual target
+// before execution if indirect expansion (`D=$HOME; rm -rf $D`) ever shows up.
+// A denylist over command text cannot follow a variable through an assignment.
 func expandUser(p string) string {
-	if !strings.HasPrefix(p, "~") {
-		return p
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
+		return p
+	}
+
+	// $HOME and ${HOME}, with or without a trailing path.
+	for _, prefix := range []string{"${HOME}", "$HOME"} {
+		if p == prefix {
+			return home
+		}
+		if strings.HasPrefix(p, prefix+"/") {
+			return filepath.Join(home, p[len(prefix)+1:])
+		}
+	}
+
+	if !strings.HasPrefix(p, "~") {
 		return p
 	}
 	if p == "~" {

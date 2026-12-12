@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
+	"syscall"
 	"time"
 )
 
@@ -42,6 +45,7 @@ func RunCmd(args []string, stdin string, timeout time.Duration, cwd string) *Cmd
 	stderrBuf := newBoundedBuffer(4 * 1024 * 1024)
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
+	killTreeOnTimeout(cmd)
 
 	err := cmd.Run()
 	res := &CmdResult{
@@ -53,6 +57,9 @@ func RunCmd(args []string, stdin string, timeout time.Duration, cwd string) *Cmd
 		res.TimedOut = true
 		res.ExitCode = -1
 		return res
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return res // exited cleanly; a daemonized descendant still holds the pipe
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -92,6 +99,7 @@ func RunCmdWithEnv(args []string, stdin string, timeout time.Duration, cwd strin
 	stderrBuf := newBoundedBuffer(4 * 1024 * 1024)
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
+	killTreeOnTimeout(cmd)
 
 	err := cmd.Run()
 	res := &CmdResult{
@@ -104,6 +112,9 @@ func RunCmdWithEnv(args []string, stdin string, timeout time.Duration, cwd strin
 		res.ExitCode = -1
 		return res
 	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return res // exited cleanly; a daemonized descendant still holds the pipe
+	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			res.ExitCode = exitErr.ExitCode()
@@ -112,6 +123,26 @@ func RunCmdWithEnv(args []string, stdin string, timeout time.Duration, cwd strin
 		return nil
 	}
 	return res
+}
+
+// killTreeOnTimeout makes a timeout kill the command's whole process tree and
+// return promptly. exec.CommandContext only kills the direct child; a grandchild
+// that inherited stdout keeps Wait blocked until it exits on its own, so the
+// timeout was not honoured (a 10s goal gate held the Stop hook until Claude
+// Code killed it at 20s, and every handler scheduled after it never ran).
+// WaitDelay bounds Wait if a descendant escaped the group and still holds a pipe.
+func killTreeOnTimeout(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = time.Second
 }
 
 // RunBackground starts a fire-and-forget subprocess, detached from the parent.

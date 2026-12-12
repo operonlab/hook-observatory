@@ -20,11 +20,11 @@ func init() {
 	core.Register("PreToolUse", core.Entry{
 		Matcher:    "AskUserQuestion",
 		Handler:    voiceNotifyHandle,
-		ModuleName: "voice_notify",
+		ModuleName: "notify",
 	})
 	entry := core.Entry{
 		Handler:    voiceNotifyHandle,
-		ModuleName: "voice_notify",
+		ModuleName: "notify",
 	}
 	core.Register("Stop", entry)
 	core.Register("SubagentStart", entry)

@@ -39,6 +39,44 @@ var sensitiveRegexes = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+`),
 }
 
+// hostEnvelopeRegexes match machine-generated prompt envelopes injected into
+// the PARENT session's prompt stream by the Claude Code harness itself —
+// background-task completion notifications (`<task-notification>…`) and
+// system-notification wrappers. Unlike systemPromptRegexes these belong to
+// 少爺's own session, so a match must only skip the summary write (keeping
+// the existing real summary intact) — never drop a system marker, which
+// would silence the session's next legit Stop announcement.
+var hostEnvelopeRegexes = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)^<task-notification>`),
+	regexp.MustCompile(`(?i)^\[system notification`),
+	// Any opening tag, bare or with attributes (`<cross-session-message from=…>`).
+	// The ~/.claude/settings.json pane-task hook skips the same shape.
+	regexp.MustCompile(`^<[A-Za-z][A-Za-z0-9_:-]*(?:\s|/?>)`),
+	// claudemd-suggestions secondary-review pipeline prompt (2026-06-11
+	// incident: announced "Below is a candidate CLAUDE.md的任務完成了" 10+
+	// times). The spawn side now clears TMUX_PANE + sets CLAUDE_VOICE=0
+	// (llmsandbox.SilenceChildEnv); this is defense-in-depth for stale binaries.
+	regexp.MustCompile(`(?i)^below is a candidate CLAUDE\.md`),
+	// Markdown-heading openers ("## Fields to extract") are machine prompts
+	// or pasted documents, never an actionable task phrase worth announcing.
+	regexp.MustCompile(`^#{1,6}\s`),
+}
+
+// profanityRegexes match common Taiwanese expletives. Venting happens; reading
+// the expletive back over TTS is worse than saying nothing, so a match drops
+// the entire summary (same policy as sensitiveRegexes) and BuildStopMessage
+// falls through to the label template. Single-char forms (幹/操/淦) only count
+// when NOT flanked by other Han characters, so 幹嘛/主幹/能幹/操作 survive.
+var profanityRegexes = []*regexp.Regexp{
+	regexp.MustCompile(`(?:^|[^\p{Han}])[幹操淦](?:[^\p{Han}]|$)`),
+	regexp.MustCompile(`幹[你妳您他她拎]娘|[操肏][你妳您他她]媽`),
+	regexp.MustCompile(`[他她你妳]?媽的`),
+	regexp.MustCompile(`靠[北杯盃腰]|哭[爸夭]`),
+	regexp.MustCompile(`三小(?:[^時]|$)|[殺啥]小`),
+	regexp.MustCompile(`[機雞][掰歪]|王八蛋|[混渾]蛋|北[七爛]|白[癡痴]|智障|婊子|賤人|去死|該死`),
+	regexp.MustCompile(`(?i)\bfuck|\bshit\b|\bwtf\b|\bdamn\b`),
+}
+
 // systemPromptRegexes match prompts emitted by host harnesses (cmux, IDE
 // integrations, automation pipelines) rather than by 少爺. cmux ≥0.63 spawns a
 // background Claude session per workspace to auto-name the tab, sending
@@ -130,6 +168,11 @@ func TaskSummaryFromPrompt(prompt string) string {
 	if first == "" {
 		return ""
 	}
+	for _, re := range hostEnvelopeRegexes {
+		if re.MatchString(first) {
+			return ""
+		}
+	}
 	if runeLen(first) > taskSummaryFirstLineMaxRune {
 		return ""
 	}
@@ -147,6 +190,11 @@ func TaskSummaryFromPrompt(prompt string) string {
 		return ""
 	}
 	for _, re := range sensitiveRegexes {
+		if re.MatchString(first) {
+			return ""
+		}
+	}
+	for _, re := range profanityRegexes {
 		if re.MatchString(first) {
 			return ""
 		}
@@ -188,12 +236,32 @@ func TaskSummaryFilePath(sessionID string) string {
 	return ""
 }
 
+// AutoMarkerPath returns the sidecar marker that tags path's current content
+// as auto-extracted (written by WriteTaskSummary, not a human/Claude curation).
+func AutoMarkerPath(path string) string { return path + ".auto" }
+
+// isAutoWritten reports whether path's current content came from the auto
+// extractor: the sidecar marker exists and was stamped at (or after) the
+// file's own mtime. A later manual write (`echo ... > file`) bumps the file
+// mtime past the stale marker, so the content counts as human again. The 2s
+// slack absorbs filesystem timestamp granularity.
+func isAutoWritten(path string, fileMod time.Time) bool {
+	mi, err := os.Stat(AutoMarkerPath(path))
+	if err != nil {
+		return false
+	}
+	return !mi.ModTime().Before(fileMod.Add(-2 * time.Second))
+}
+
 // WriteTaskSummary writes summary to path with three guards:
 //   - dedup: skip if existing content already matches
-//   - human-summary preservation: if existing file is recent (< 5min) and its
-//     length sits in the human-curated range (6-35 runes), keep it. This
-//     gives Claude / the user a window to overwrite with a precise summary
-//     that auto-extraction shouldn't immediately stomp on.
+//   - human-summary preservation: if existing file is recent (< 5min), its
+//     length sits in the human-curated range (6-35 runes), AND it was not
+//     auto-written, keep it. This gives Claude / the user a window to
+//     overwrite with a precise summary that auto-extraction shouldn't stomp.
+//     Auto-over-auto always overwrites: each new actionable prompt must win,
+//     otherwise queued/rapid-fire instructions announce the stale first task
+//     (2026-06-11 「永遠讀第一個 input」 complaint).
 //   - atomic write: tmp file + rename so a torn write never leaves partial
 //     data for getTaskSummary() to read.
 //
@@ -210,7 +278,8 @@ func WriteTaskSummary(path, summary string) {
 		if info, statErr := os.Stat(path); statErr == nil {
 			oldRunes := runeLen(old)
 			if oldRunes >= taskSummaryHumanGuardMin && oldRunes <= taskSummaryHumanGuardMax &&
-				time.Since(info.ModTime()) < taskSummaryHumanGuardWindow {
+				time.Since(info.ModTime()) < taskSummaryHumanGuardWindow &&
+				!isAutoWritten(path, info.ModTime()) {
 				return
 			}
 		}
@@ -230,7 +299,11 @@ func WriteTaskSummary(path, summary string) {
 		os.Remove(tmpName)
 		return
 	}
-	_ = os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return
+	}
+	_ = os.WriteFile(AutoMarkerPath(path), []byte{}, 0o644)
 }
 
 // HandleUserPromptSubmit is the package entrypoint called by the
@@ -242,6 +315,14 @@ func WriteTaskSummary(path, summary string) {
 // consumed once by Guard 0.6 in the Stop handler so the background session's
 // Stop event is silently dropped instead of producing a duplicate TTS.
 func HandleUserPromptSubmit(rawJSON string) {
+	// Silenced sessions (CLAUDE_VOICE=0 / CMUX_NO_NOTIFY=1: llm_haiku capture
+	// window, agentctl workers, headless pipelines) must not write summary
+	// files either — a child that inherits the parent's TMUX_PANE would stomp
+	// the parent pane's summary, and the next legit Stop reads it aloud.
+	// Handle() already gates the announce path on the same switch.
+	if NotifySilenced() {
+		return
+	}
 	var data struct {
 		Prompt    string `json:"prompt"`
 		SessionID string `json:"session_id"`

@@ -75,3 +75,29 @@ func TestSecretScanGitHubToken(t *testing.T) {
 		t.Error("expected GitHub token finding, got none")
 	}
 }
+
+// 間接引用語法不是秘密——字面值本身就是「去哪裡拿」的指令。
+// 2026-08-06：一份 litellm config 有 37 個 os.environ/ 引用、零硬編，
+// 卻因為每一行都命中 Generic Secret Assignment 而擋下 push（35 處誤報）。
+// **對最正確的設定叫得最大聲的 guard，會被關掉。**
+func TestSecretScanIndirectionRefsAreNotSecrets(t *testing.T) {
+	diff := "+++ b/config.yaml\n" +
+		`+  api_key: "os.environ/GLM_API_KEY"` + "\n" +
+		`+  api_key: "${env:OPENAI_KEY}"` + "\n" +
+		`+  password: "vault:secret/data/db#pass"` + "\n"
+	if got := ssScanAddedLines(diff); len(got) != 0 {
+		t.Errorf("間接引用不該被判為秘密，卻抓到 %d 筆：%v", len(got), got)
+	}
+}
+
+// 反向斷言：放寬 allowlist 之後，真正硬編的秘密必須照樣擋。
+// 少了這條，上面那條可以靠「整條檢查關掉」通過。
+// 行尾的 `// nosec` 是給**掃描器自己**看的：這一行按設計就得長得像硬編秘密，
+// 否則反向斷言證明不了東西。少了它，這個檔案一進版控就會擋住自己的推送。
+func TestSecretScanStillCatchesHardcoded(t *testing.T) {
+	diff := "+++ b/config.yaml\n" +
+		`+  api_key: "sk-proj-RealLookingKey1234567890abcdef"` + "\n" // nosec
+	if got := ssScanAddedLines(diff); len(got) == 0 {
+		t.Error("硬編的 api_key 必須被抓到，卻放行了")
+	}
+}

@@ -23,7 +23,7 @@ func init() {
 		Matcher:    "",
 		Handler:    relaySignalHandle,
 		Critical:   false,
-		ModuleName: "relay_signal",
+		ModuleName: "relay",
 	})
 }
 

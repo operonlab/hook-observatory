@@ -79,7 +79,11 @@ func (c *MemvaultClient) post(path string, body map[string]any) (map[string]any,
 	return c.do(req)
 }
 
+// do is the single exit for every request this client makes, which makes it
+// the right place to attach the internal credential — post() and UpdateBlock()
+// both funnel through here, so neither can be left out.
 func (c *MemvaultClient) do(req *http.Request) (map[string]any, error) {
+	core.SetInternalAuth(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("memvault: http: %w", err)

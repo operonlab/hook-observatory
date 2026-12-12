@@ -39,7 +39,7 @@ func init() {
 		Matcher:    "",
 		Handler:    reviewGateHandle,
 		Critical:   true,
-		ModuleName: "review_gate",
+		ModuleName: "stopgate",
 	})
 }
 
@@ -72,7 +72,30 @@ func reviewGateHandle(eventType, _ string, _ map[string]any, rawInput string) co
 		))
 	}
 
-	return core.Message(fmt.Sprintf("⚠ %d uncommitted code change(s): %s", len(changedFiles), fileSummary))
+	return core.Notice{
+		Tag:    "review-gate",
+		Level:  core.LevelAlert,
+		Scope:  reviewGateRepoName(cwd),
+		Head:   fmt.Sprintf("%d 檔未 commit", len(changedFiles)),
+		Detail: core.NoticeFileList(changedFiles, 3),
+		Action: "git add -A && git commit",
+		Delta:  core.NoticeDelta("review-gate", cwd, noticeSessionID(rawInput), len(changedFiles)),
+	}.Result()
+}
+
+// reviewGateRepoName is the repo's directory name, or "" when the cwd is not in
+// a repo. The full path was what the message used to carry, and five nested
+// paths wrapped the line twice — the repo name is the part that distinguishes
+// one Stop notice from another.
+func reviewGateRepoName(cwd string) string {
+	result := core.RunCmd(
+		[]string{"git", "rev-parse", "--show-toplevel"},
+		"", 5*time.Second, cwd,
+	)
+	if result == nil || result.ExitCode != 0 {
+		return ""
+	}
+	return filepath.Base(strings.TrimSpace(result.Stdout))
 }
 
 func reviewGateLoadConfig() map[string]any {

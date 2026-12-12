@@ -7,7 +7,7 @@ package handlers
 
 import (
 	"encoding/json"
-	"os"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 	"regexp"
 
 	"github.com/joneshong/hook-observatory/internal/core"
@@ -57,7 +57,7 @@ func sentinelNotifyHandle(eventType, toolName string, toolInput map[string]any, 
 		return core.Allow()
 	}
 
-	agentID := os.Getenv("CLAUDE_SESSION_ID")
+	agentID := core.ClaudeSessionID()
 	if agentID == "" {
 		agentID = "unknown-agent"
 	}
@@ -117,5 +117,5 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	return textutil.ClipBytes(s, n)
 }

@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"encoding/json"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/joneshong/hook-observatory/internal/core"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 )
 
 func init() {
@@ -14,7 +16,7 @@ func init() {
 		Matcher:    "Bash",
 		Handler:    secretScanHandle,
 		Critical:   true,
-		ModuleName: "secret_scan",
+		ModuleName: "safety",
 	})
 }
 
@@ -23,7 +25,7 @@ func init() {
 // Scans the unpushed git diff for hardcoded secrets before a `git push`.
 // Escape hatches: SECRET_SCAN_DISABLE=1 env var, or `# nosec` / `// nosec` line suffix.
 // On timeout or diff-fetch failure, warns (message) rather than blocking.
-func secretScanHandle(_, toolName string, toolInput map[string]any, _ string) core.HookResult {
+func secretScanHandle(_, toolName string, toolInput map[string]any, rawInput string) core.HookResult {
 	if toolName != "Bash" {
 		return core.Allow()
 	}
@@ -44,9 +46,17 @@ func secretScanHandle(_, toolName string, toolInput map[string]any, _ string) co
 		return core.Allow()
 	}
 
-	diffText, ok := ssGetUnpushedDiff()
+	diffText, ok := ssGetUnpushedDiff(ssResolveRepoDir(command, rawInput))
 	if !ok {
-		return core.Message("⚠️ secret scan: 無法取得 diff，掃描跳過")
+		// A scan that could not run is neither clean nor dirty, and the
+		// difference matters here: read as "clean", this line is the only
+		// thing standing between an unscanned diff and a push.
+		return core.Notice{
+			Tag:    "secret-scan",
+			Level:  core.LevelAlert,
+			Head:   "掃描跳過 — 取不到 diff",
+			Detail: "查不到，不等於乾淨",
+		}.Result()
 	}
 	if strings.TrimSpace(diffText) == "" {
 		return core.Allow()
@@ -102,6 +112,19 @@ var ssPatterns = []ssPattern{
 var ssFalsePositiveTokens = []string{
 	"example", "placeholder", "changeme", "todo", "fixme",
 	"your-", "your_", "xxx", "dummy", "fake", "mock", "test_", "sample", "template",
+	// Indirection syntax — the literal IS the lookup instruction, so it can never
+	// be the secret itself. Without these, a config that does everything right
+	// (no hardcoded values, all env lookups) trips the guard on every single line:
+	// 2026-08-06 a litellm config with 37 `os.environ/` refs and zero hardcoded
+	// keys blocked a push with 35 detections. A guard that fires hardest on the
+	// most correct configuration is a guard that gets disabled.
+	"os.environ/", // litellm
+	"${env:",      // vscode / docker-compose style
+	"$env:",       // powershell
+	"env(",        // various templating
+	"vault:",      // hashicorp vault ref
+	"secretref:",  // k8s external-secrets
+	"throwaway",   // 演練/測試用的拋棄式憑證
 }
 
 // File path substrings that mean "skip this file"
@@ -120,15 +143,55 @@ var reGitPushCmd = regexp.MustCompile(`\bgit\s+push\b`)
 // Diff fetching
 // ---------------------------------------------------------------------------
 
+var (
+	reGitDashC  = regexp.MustCompile(`\bgit\s+-C\s+(\S+)`)
+	reLeadingCd = regexp.MustCompile(`(?:^|&&|;)\s*cd\s+(\S+)`)
+)
+
+// ssResolveRepoDir works out **which repo is actually being pushed**.
+//
+// 2026-08-06: this used to pass "" and therefore inherited the hook process's
+// own cwd. Pushing ~/dotfiles got scanned against ~/workshop's 280 unpushed
+// commits — the scan was blind to what was really leaving the machine while
+// loudly reporting an unrelated repo. A secret scan pointed at the wrong repo
+// is wrong in both directions at once.
+//
+// Precedence: `git -C <dir>` > leading `cd <dir>` > the hook payload's cwd.
+func ssResolveRepoDir(command, rawInput string) string {
+	if m := reGitDashC.FindStringSubmatch(command); len(m) == 2 {
+		return expandHome(m[1])
+	}
+	if m := reLeadingCd.FindStringSubmatch(command); len(m) == 2 {
+		return expandHome(m[1])
+	}
+	var payload struct {
+		Cwd string `json:"cwd"`
+	}
+	if json.Unmarshal([]byte(rawInput), &payload) == nil && payload.Cwd != "" {
+		return payload.Cwd
+	}
+	return ""
+}
+
+func expandHome(p string) string {
+	p = strings.Trim(p, `"'`)
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return h + p[1:]
+		}
+	}
+	return p
+}
+
 // ssGetUnpushedDiff returns (diffText, true) or ("", false) on failure.
-func ssGetUnpushedDiff() (string, bool) {
+func ssGetUnpushedDiff(repoDir string) (string, bool) {
 	attempts := [][]string{
 		{"git", "diff", "@{upstream}..HEAD"},
 		{"git", "diff", "origin/main..HEAD"},
 		{"git", "log", "-1", "-p", "--format="},
 	}
 	for _, args := range attempts {
-		res := core.RunCmd(args, "", 3*time.Second, "")
+		res := core.RunCmd(args, "", 3*time.Second, repoDir)
 		if res != nil && res.ExitCode == 0 {
 			return res.Stdout, true
 		}
@@ -184,7 +247,7 @@ func ssScanAddedLines(diffText string) []string {
 			if p.re.MatchString(addedLine) {
 				preview := strings.TrimSpace(addedLine)
 				if len(preview) > 40 {
-					preview = preview[:40] + "..."
+					preview = textutil.ClipBytes(preview, 40) + "..."
 				}
 				findings = append(findings, p.label+" in "+currentFile+": "+preview)
 				break // one finding per line

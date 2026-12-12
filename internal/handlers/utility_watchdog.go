@@ -45,7 +45,7 @@ func init() {
 		Matcher:    "",
 		Handler:    utilityWatchdogHandle,
 		Critical:   false,
-		ModuleName: "utility_watchdog",
+		ModuleName: "briefing",
 	}
 	core.Register("SessionEnd", entry)
 	core.Register("SessionStart", entry)
@@ -364,10 +364,14 @@ func uwHandleSessionStart() core.HookResult {
 					}
 					parts = append(parts, name+"("+scoreStr+")")
 				}
-				messages = append(messages,
-					"[Utility Watchdog] "+itoa(len(flagged))+" skills below threshold: "+
-						strings.Join(parts, ", ")+". Consider /skill-optimizer.",
-				)
+				messages = append(messages, core.Notice{
+					Tag:    "utility-watchdog",
+					Level:  core.LevelInfo,
+					Scope:  "skills",
+					Head:   itoa(len(flagged)) + " 個低於效用門檻",
+					Detail: strings.Join(parts, ", "),
+					Action: "/skill-optimizer",
+				}.Render())
 
 				// Clean up: remove alerted skills
 				var remaining []string
@@ -404,16 +408,21 @@ func uwHandleSessionStart() core.HookResult {
 				}
 			}
 			if len(createLines) >= uwCreateThreshold {
-				messages = append(messages,
-					"[CreateOnMiss] "+itoa(len(createLines))+" sessions completed without skills. Consider /create-skill.",
-				)
+				messages = append(messages, core.Notice{
+					Tag:    "create-on-miss",
+					Level:  core.LevelInfo,
+					Head:   itoa(len(createLines)) + " 個 session 結束時沒用到任何 skill",
+					Action: "/create-skill",
+				}.Render())
 				_ = os.WriteFile(createFile, []byte(""), 0o644)
 			}
 		}
 	}
 
 	if len(messages) > 0 {
-		return core.Message(strings.Join(messages, " | "))
+		// Newline, not " | ": each entry is now a two-line notice, and a pipe
+		// ran the first one's action into the second one's prefix.
+		return core.Message(strings.Join(messages, "\n"))
 	}
 	return core.Allow()
 }

@@ -14,8 +14,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func buildBinary(t *testing.T) string {
@@ -38,16 +40,39 @@ func buildBinary(t *testing.T) string {
 
 func run(t *testing.T, bin, event string, stdin string, env ...string) string {
 	t.Helper()
+	return strings.TrimSpace(runRaw(t, bin, event, stdin, env...))
+}
+
+// runRaw returns stdout untouched, for checks about leading/trailing bytes.
+func runRaw(t *testing.T, bin, event string, stdin string, env ...string) string {
+	t.Helper()
 	cmd := exec.Command(bin, event)
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stderr = io.Discard
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	cmd.Env = append(os.Environ(), env...)
+	// AI_AGENTS_DIR first so an explicit caller override still wins — without
+	// it the exec'd binary's agent_registry handler writes fixture sids into
+	// the REAL /tmp/ai-agents (2026-07-11: leaked abc123 entries inflated the
+	// status-bar agent pill twice in one day).
+	// The run inherits the Claude Code session it was started from: its notice
+	// sink and its once-per-session record would take the fixtures' notices
+	// into that real session's pane, and hide them from it afterwards.
+	// GOALKEEP_DIR: SessionStart sweeps stale goals, and must not do it to the
+	// owner's live ones.
+	// CLAUDE_VOICE / CMUX_NO_NOTIFY: a Stop otherwise reaches voice notify and
+	// the cmux relay, which announce the caller's real pane.
+	cmd.Env = append(append(os.Environ(),
+		"AI_AGENTS_DIR="+t.TempDir(),
+		"HOOK_NOTICES_SINK=",
+		"HOOK_NOTICE_ONCE="+t.TempDir(),
+		"GOALKEEP_DIR="+t.TempDir(),
+		"CLAUDE_VOICE=0",
+		"CMUX_NO_NOTIFY=1"), env...)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("dispatcher failed: %v", err)
 	}
-	return strings.TrimSpace(out.String())
+	return out.String()
 }
 
 // setupIsolatedEnv points HOOK_OBSERVATORY_ROOT + home-derived paths at a
@@ -190,17 +215,87 @@ func TestSessionCostWritesJSONL(t *testing.T) {
 	}
 }
 
-func TestUserPromptSubmitPassthroughHasNoWrapper(t *testing.T) {
-	// No handler currently produces passthrough text, so stdout should be empty
-	// or "{}" — never the passthrough format "\nfoo".
-	bin := buildBinary(t)
-	out := run(t, bin, "UserPromptSubmit", `{"tool_input":{"prompt":"hello"}}`)
-	// Acceptable: "" or "{}" — reject anything else that looks like JSON-wrapped passthrough
-	if out != "" && out != "{}" {
-		// Ensure it is still valid JSON (no one emitted text yet)
-		var v any
-		if err := json.Unmarshal([]byte(out), &v); err != nil {
-			t.Errorf("UserPromptSubmit with no passthrough handlers should yield empty or {} JSON, got %q", out)
+// The handler's unit tests call it directly; this proves SessionStart dispatch
+// reaches it. --modules=stopgate keeps the other SessionStart handlers (gh
+// calls, version cleanup) out of a test run.
+func TestSessionStartSweepsAStaleGoal(t *testing.T) {
+	// Same rule as withSweepCLI: the published repo has neither stations/goalkeep
+	// nor libs/, so the handler has nothing to run. With libs/ present a missing
+	// goalkeep is a broken monorepo and fails here rather than skipping green.
+	_, gkErr := os.Stat(filepath.Join("..", "..", "goalkeep"))
+	_, libsErr := os.Stat(filepath.Join("..", "..", "..", "libs"))
+	if os.IsNotExist(gkErr) {
+		if os.IsNotExist(libsErr) {
+			t.Skip("not inside the upstream monorepo: no stations/goalkeep to sweep with")
 		}
+		t.Fatalf("inside the monorepo but stations/goalkeep is missing: %v", gkErr)
+	}
+	bin := buildBinary(t)
+	gk := t.TempDir()
+	path := filepath.Join(gk, "s-old.json")
+	if err := os.WriteFile(path, []byte(`{"session_id":"s-old","status":"active","version":1,"gates":["false"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin, "SessionStart", "--modules=stopgate")
+	cmd.Stdin = strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"s-old","source":"resume"}`)
+	cmd.Env = append(os.Environ(),
+		"AI_AGENTS_DIR="+t.TempDir(),
+		"HOOK_NOTICES_SINK=",
+		"HOOK_NOTICE_ONCE="+t.TempDir(),
+		"GOALKEEP_DIR="+gk)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("dispatcher failed: %v", err)
+	}
+
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), `"abandoned"`) {
+		t.Fatalf("SessionStart did not sweep the stale goal; file now: %s\nstdout: %s", data, out)
+	}
+	if !strings.Contains(string(out), "goal 已撤下") {
+		t.Fatalf("resumed session not told, stdout: %s", out)
+	}
+}
+
+func TestUserPromptSubmitPassthroughHasNoWrapper(t *testing.T) {
+	// Since 2026-12-07 the time anchor emits one plain-text line on every
+	// prompt, so stdout is that line (or "", "{}", JSON) — but never the old
+	// passthrough wrapper format "\nfoo".
+	bin := buildBinary(t)
+	raw := runRaw(t, bin, "UserPromptSubmit", `{"tool_input":{"prompt":"hello"}}`)
+	if strings.HasPrefix(raw, "\n") {
+		t.Errorf("UserPromptSubmit passthrough must not use the \"\\nfoo\" wrapper, got %q", raw)
+	}
+	out := strings.TrimSpace(raw)
+	if out == "" || out == "{}" {
+		return
+	}
+	var v any
+	if json.Unmarshal([]byte(out), &v) == nil {
+		return
+	}
+	if !strings.Contains(out, "現在時刻：") {
+		t.Errorf("plain-text UserPromptSubmit output should come from a known handler (time anchor), got %q", out)
+	}
+}
+
+// A Stop through the real binary must not reach voice notify: the run inherits
+// the tmux pane of whoever started `make test`, so the Stop handler would read
+// that pane's real task file aloud and post its cmux banner (2026-10-12: a test
+// run announced "少爺，Pin edge-tts to PR491 fix的任務完成了").
+func TestStopRunDoesNotNotify(t *testing.T) {
+	bin := buildBinary(t)
+	pane := "%itest" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	// The pane stands in for the caller's real one; volume 0 keeps a regression quiet.
+	run(t, bin, "Stop", `{"session_id":"silent0001"}`, "TMUX_PANE="+pane, "CLAUDE_VOICE_VOLUME=0")
+
+	data, _ := os.ReadFile("/tmp/voice-notify.log")
+	if strings.Contains(string(data), "ident="+pane+" ") {
+		t.Fatalf("voice notify handled the test's Stop for pane %s (see /tmp/voice-notify.log)", pane)
 	}
 }

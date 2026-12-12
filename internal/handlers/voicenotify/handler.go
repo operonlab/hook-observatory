@@ -10,14 +10,16 @@ import (
 	"time"
 )
 
-// debugLog appends a single diagnostic line to /tmp/voice-notify.log.
+// debugLog appends a single diagnostic line to /tmp/voice-notify.log
+// (VOICE_NOTIFY_LOG overrides it, so tests stay out of the live log).
 // Silent on any error — TTS path must never fail because of logging.
-// Gated by CLAUDE_VOICE_DEBUG=1 so production runs leave no disk trail.
+// Always on: Stop outcomes and which playback tier spoke are read from here.
 func debugLog(event, ident, outcome, extra, tail string) {
-	if os.Getenv("CLAUDE_VOICE_DEBUG") != "1" {
-		return
+	path := os.Getenv("VOICE_NOTIFY_LOG")
+	if path == "" {
+		path = "/tmp/voice-notify.log"
 	}
-	f, err := os.OpenFile("/tmp/voice-notify.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}
@@ -30,8 +32,21 @@ func debugLog(event, ident, outcome, extra, tail string) {
 // Handle is the Go port of voice_notify.py:handle. Returns true if the caller
 // should treat the event as "handled" (the core dispatcher ignores return
 // and always returns Allow — this is kept for future use / tests).
+// NotifySilenced reports whether this session opted out of completion
+// notifications. Returns true when ANY of the following holds:
+//   - CLAUDE_VOICE=0  (global TTS kill-switch)
+//   - CMUX_NO_NOTIFY=1  (spawn-side mark for automation sub-sessions —
+//     agentctl/mjs workers, headless `claude -p`; same env the cmux relay
+//     honours, so one mark silences both banner and TTS)
+//   - quiet-file present and not expired (wsched-managed runtime mute)
+func NotifySilenced() bool {
+	return os.Getenv("CLAUDE_VOICE") == "0" ||
+		os.Getenv("CMUX_NO_NOTIFY") == "1" ||
+		TtsQuietFileSilenced()
+}
+
 func Handle(eventType, toolName string, rawInput string) {
-	if os.Getenv("CLAUDE_VOICE") == "0" {
+	if NotifySilenced() {
 		return
 	}
 
@@ -107,15 +122,16 @@ func Handle(eventType, toolName string, rawInput string) {
 		// Guards 1.5 + 1.7 inside handleStopWithTracking.
 		if DebounceOK("stop", sessionID) {
 			debugLog("Stop", ident, "passed", "", msgTail)
-			handleStopWithTracking(ident)
+			startStopAnnouncement(ident, sessionID,
+				stringField(data, "transcript_path"),
+				stringField(data, "last_assistant_message"))
 		} else {
 			debugLog("Stop", ident, "skip_debounce", "", msgTail)
 		}
 	}
 }
 
-func handleStopWithTracking(ident string) {
-	msg := BuildStopMessage()
+func handleStopWithTracking(ident, msg string) {
 	if GetRedis() == nil {
 		EnqueueTTS(msg)
 		return

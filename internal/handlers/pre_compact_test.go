@@ -142,15 +142,15 @@ func TestPreCompactHandle_WellFormedPayload(t *testing.T) {
 	raw := `{"session_id":"integ-001","trigger":"auto","cwd":"/Users/tester/workshop"}`
 	result := core.Dispatch("PreCompact", raw)
 
-	// Dispatch returns JSON; message field must be present and non-empty.
+	// Dispatch returns JSON; systemMessage field must be present and non-empty.
 	var out map[string]any
 	if err := json.Unmarshal([]byte(result), &out); err != nil {
 		t.Fatalf("output is not valid JSON: %v\nraw: %s", err, result)
 	}
 
-	msg, _ := out["message"].(string)
+	msg, _ := out["systemMessage"].(string)
 	if msg == "" {
-		t.Errorf("expected non-empty message field in output, got: %s", result)
+		t.Errorf("expected non-empty systemMessage field in output, got: %s", result)
 	}
 	if !strings.Contains(msg, "PreCompact") {
 		t.Errorf("message should contain 'PreCompact', got: %s", msg)

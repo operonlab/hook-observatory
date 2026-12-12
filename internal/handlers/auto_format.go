@@ -6,7 +6,6 @@ package handlers
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -19,7 +18,7 @@ func init() {
 		Matcher:    "Edit|Write",
 		Handler:    autoFormatHandle,
 		Critical:   false,
-		ModuleName: "auto_format",
+		ModuleName: "rewrite",
 	})
 }
 
@@ -129,16 +128,26 @@ func autoFormatFindBiomeConfig(filePath string) string {
 	}
 }
 
+// autoFormatBiomeFromConfig is a seam. Cfg() is a sync.Once singleton, so a
+// test in this package cannot vary tools.biome; without the seam the fallback
+// assertion silently agrees with any implementation whenever the configured
+// value happens to be empty.
+var autoFormatBiomeFromConfig = func() string { return core.Cfg().GetTool("biome") }
+
+// autoFormatFindBiomeBin prefers the project's own biome, then falls back to
+// whatever tools.biome resolves to.
+//
+// The config lookup is what makes the fallback reachable at all: biome ships
+// per-project via node_modules and is often absent from PATH, so a repo with a
+// biome.json but no local install would otherwise get silently skipped —
+// formatting that looks configured but never runs. tools.biome defaults to
+// "auto" (PATH lookup), so pointing it at a known install is opt-in.
 func autoFormatFindBiomeBin(configDir string) string {
 	localBin := filepath.Join(configDir, "node_modules", ".bin", "biome")
 	if info, err := os.Stat(localBin); err == nil && !info.IsDir() {
 		return localBin
 	}
-	p, err := exec.LookPath("biome")
-	if err == nil {
-		return p
-	}
-	return ""
+	return autoFormatBiomeFromConfig()
 }
 
 func autoFormatPython(filePath string) {

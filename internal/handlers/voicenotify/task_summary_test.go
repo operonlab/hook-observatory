@@ -211,11 +211,66 @@ func TestWriteTaskSummary_FreshWriteAndDedup(t *testing.T) {
 		t.Errorf("dedup failed: mtime changed (%v → %v)", info1.ModTime(), info2.ModTime())
 	}
 
-	// Different content within 5min and 6-35 rune old content → preserved (human guard)
+	// Auto-over-auto: a newer actionable prompt must replace the previous
+	// auto summary even inside the 5-min window — announcements track the
+	// LATEST instruction, not the first (2026-06-11 latest-wins fix).
 	WriteTaskSummary(path, "改 SoundSource bug")
 	got, _ = os.ReadFile(path)
-	if string(got) != "修 emoji 過濾" {
-		t.Errorf("human-guard: expected old preserved, got %q", got)
+	if string(got) != "改 SoundSource bug" {
+		t.Errorf("auto-over-auto: expected latest to win, got %q", got)
+	}
+}
+
+func TestWriteTaskSummary_HumanWriteProtected(t *testing.T) {
+	// A manual write (voice-state rule: `echo ... > file`, no .auto marker)
+	// that is fresh and human-shaped must survive auto-extraction for 5 min.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "task.txt")
+	_ = os.WriteFile(path, []byte("人工精修的任務摘要"), 0o644)
+
+	WriteTaskSummary(path, "自動擷取想要蓋掉它")
+	got, _ := os.ReadFile(path)
+	if string(got) != "人工精修的任務摘要" {
+		t.Errorf("human-guard: expected manual content preserved, got %q", got)
+	}
+}
+
+func TestWriteTaskSummary_ManualOverwriteReArmsGuard(t *testing.T) {
+	// auto write → manual overwrite (file mtime newer than stale marker) →
+	// the manual content must be protected again despite the marker existing.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "task.txt")
+
+	WriteTaskSummary(path, "第一個自動摘要")
+	_ = os.WriteFile(path, []byte("人工後來覆寫的摘要"), 0o644)
+	// Make the manual write unambiguously newer than the stale marker.
+	newer := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(path, newer, newer)
+
+	WriteTaskSummary(path, "第二個自動摘要")
+	got, _ := os.ReadFile(path)
+	if string(got) != "人工後來覆寫的摘要" {
+		t.Errorf("stale marker must not tag manual content as auto, got %q", got)
+	}
+}
+
+func TestGetTaskSummary_ConsumeRemovesAutoMarker(t *testing.T) {
+	t.Setenv("TMUX_PANE", "%test-consume")
+	t.Setenv("CLAUDE_SESSION_ID", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	path := "/tmp/claude-task-test-consume.txt"
+	defer os.Remove(path)
+	defer os.Remove(AutoMarkerPath(path))
+
+	WriteTaskSummary(path, "等待播報的任務摘要")
+	if _, err := os.Stat(AutoMarkerPath(path)); err != nil {
+		t.Fatalf("auto write must create marker: %v", err)
+	}
+	if got := getTaskSummary(); got != "等待播報的任務摘要" {
+		t.Fatalf("getTaskSummary got %q", got)
+	}
+	if _, err := os.Stat(AutoMarkerPath(path)); !os.IsNotExist(err) {
+		t.Error("consume must remove the auto marker alongside the summary file")
 	}
 }
 
@@ -266,6 +321,8 @@ func TestWriteTaskSummary_EmptyInputsNoOp(t *testing.T) {
 
 func TestHandleUserPromptSubmit_EndToEnd(t *testing.T) {
 	t.Setenv("TMUX_PANE", "%test-end2end")
+	t.Setenv("CLAUDE_VOICE", "")
+	t.Setenv("CMUX_NO_NOTIFY", "")
 	path := "/tmp/claude-task-test-end2end.txt"
 	defer os.Remove(path)
 	os.Remove(path) // clean slate
@@ -286,6 +343,48 @@ func TestHandleUserPromptSubmit_BadJSONNoPanic(t *testing.T) {
 	HandleUserPromptSubmit(``)
 	HandleUserPromptSubmit(`{}`)
 	// success = no panic
+}
+
+func TestHandleUserPromptSubmit_SilencedSessionSkipsWrite(t *testing.T) {
+	// 2026-06-11 incident: llm_haiku's capture window runs claude with
+	// CLAUDE_VOICE=0, yet its UserPromptSubmit still wrote "## Fields to
+	// extract" into the pane summary file. Silenced sessions must skip the
+	// write path entirely, mirroring Handle()'s announce gate.
+	for _, env := range []struct{ key, val string }{
+		{"CLAUDE_VOICE", "0"},
+		{"CMUX_NO_NOTIFY", "1"},
+	} {
+		t.Setenv("TMUX_PANE", "%test-silenced")
+		t.Setenv("CLAUDE_VOICE", "")
+		t.Setenv("CMUX_NO_NOTIFY", "")
+		t.Setenv(env.key, env.val)
+		path := "/tmp/claude-task-test-silenced.txt"
+		os.Remove(path)
+		defer os.Remove(path)
+
+		HandleUserPromptSubmit(`{"prompt":"幫我修 voice_notify 的 emoji 過濾 bug","session_id":"019dfff5"}`)
+		if _, err := os.Stat(path); err == nil {
+			t.Errorf("%s=%s: summary file must NOT be written for silenced session", env.key, env.val)
+		}
+	}
+}
+
+func TestTaskSummaryFromPrompt_RejectsPipelineEnvelopes(t *testing.T) {
+	// claudemd-suggestions + extraction pipeline prompts must never become
+	// the announced task summary (2026-06-11 "Below is a candidate
+	// CLAUDE.md的任務完成了" ×10 incident).
+	cases := []string{
+		"Below is a candidate CLAUDE.md suggestion auto-extracted from a Claude Code session.",
+		"below is a candidate claude.md suggestion",
+		"## Fields to extract",
+		"# 某份貼上的文件標題不是任務",
+		"### Step 3: verify the output",
+	}
+	for _, in := range cases {
+		if got := TaskSummaryFromPrompt(in); got != "" {
+			t.Errorf("pipeline envelope %q should produce empty, got %q", in, got)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -416,5 +515,98 @@ func TestHandleUserPromptSubmit_HumanPromptWritesTaskNoMarker(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Errorf("human prompt should NOT create marker, but it exists")
+	}
+}
+
+func TestTaskSummaryFromPrompt_RejectsHostEnvelopes(t *testing.T) {
+	// Background-task completion notifications arrive in the PARENT session's
+	// prompt stream as an XML envelope. The first line is a bare tag — reading
+	// it back over TTS produced "少爺，<task-notification>的任務完成了".
+	envelopes := []string{
+		"<task-notification>\n<task-id>w6qzcfdm7</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>",
+		"<task-notification>",
+		"[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n<task-id>x</task-id>",
+		"<system-reminder>\nsome injected reminder text\n</system-reminder>",
+		// Opening tag WITH attributes: SendMessage from another session
+		// (2026-10-24: 「少爺，<cross-session-message from="u的任務完成了」).
+		"<cross-session-message from=\"uds:/tmp/cc-socks/6a1b.sock\">\n幫我把竹林三道縫重跑一次\n</cross-session-message>",
+		"<cross-session-message from=\"uds:/tmp/cc-socks/1\">幫我把竹林三道縫重跑一次</cross-session-message>",
+		"<teammate-message teammate_id=\"reviewer\" color=\"blue\">審查完成，請看結果</teammate-message>",
+	}
+	for _, in := range envelopes {
+		if got := TaskSummaryFromPrompt(in); got != "" {
+			t.Errorf("host envelope %.40q should produce empty, got %q", in, got)
+		}
+	}
+}
+
+func TestHandleUserPromptSubmit_EnvelopeDoesNotStompOrMark(t *testing.T) {
+	// The envelope arrives in 少爺's OWN session — it must skip the summary
+	// write (preserving the real summary) WITHOUT dropping a system marker,
+	// or the session's next legit Stop announcement would be silenced.
+	t.Setenv("TMUX_PANE", "%test-envelope")
+	taskPath := "/tmp/claude-task-test-envelope.txt"
+	markerPath := "/tmp/claude-system-test-envelope.marker"
+	defer func() {
+		os.Remove(taskPath)
+		os.Remove(markerPath)
+	}()
+	os.Remove(markerPath)
+	_ = os.WriteFile(taskPath, []byte("修 TTS 播報 bug"), 0o644)
+
+	HandleUserPromptSubmit(`{"prompt":"<task-notification>\n<task-id>w1</task-id>\n<status>completed</status>","session_id":"019dfff5"}`)
+
+	got, err := os.ReadFile(taskPath)
+	if err != nil || string(got) != "修 TTS 播報 bug" {
+		t.Errorf("envelope stomped real summary: got %q err=%v", got, err)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Errorf("envelope must NOT create system marker (would silence the session's own Stop)")
+	}
+}
+
+func TestTaskSummaryFromPrompt_DropsProfanity(t *testing.T) {
+	// Venting prompts must never be read back over TTS — drop the whole
+	// summary (same policy as credentials) so Stop falls through to the
+	// label template instead of repeating the expletive.
+	profane := []string{
+		"幹 這個 bug 又出現了快修",
+		"靠北 測試全紅了重跑一次",
+		"靠腰 部署又失敗了",
+		"他媽的 redis 又斷線了",
+		"媽的 這段 code 重寫",
+		"操 編譯又炸了",
+		"三小啦這什麼錯誤訊息",
+		"殺小 這 API 又改了",
+		"機掰 這 API 又改格式",
+		"雞掰 文件跟實作不一樣",
+		"北七 設計 重寫這段",
+		"白癡 邏輯 整段重構",
+		"智障 流程 幫我改掉",
+		"王八蛋 又把 main 弄壞了",
+		"去死吧這個 daemon 重啟它",
+		"fuck this build 修一下",
+		"what the shit 重新部署",
+	}
+	for _, in := range profane {
+		if got := TaskSummaryFromPrompt(in); got != "" {
+			t.Errorf("profane prompt %q should produce empty, got %q", in, got)
+		}
+	}
+}
+
+func TestTaskSummaryFromPrompt_ProfanityNoFalsePositives(t *testing.T) {
+	// Single-char expletives (幹/操) embedded in legit Han words must survive.
+	cases := map[string]string{
+		"幫我整理操作 redis 的流程": "整理操作 redis 的流程",
+		"三小時後再跑一次備份":       "三小時後再跑一次備份",
+		"把主幹道路規劃圖畫出來":      "把主幹道路規劃圖畫出來",
+		"幹嘛這樣設計 幫我改成單例":    "幹嘛這樣設計 幫您改成單例",
+		"找一個能幹的部屬流程":       "找一個能幹的部屬流程",
+	}
+	for in, want := range cases {
+		if got := TaskSummaryFromPrompt(in); got != want {
+			t.Errorf("\n  in=%q\n got=%q\nwant=%q", in, got, want)
+		}
 	}
 }

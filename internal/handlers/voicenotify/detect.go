@@ -9,6 +9,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/joneshong/hook-observatory/internal/core"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 )
 
 // stripEmoji removes emoji and other non-pronounceable Unicode marks
@@ -66,20 +69,34 @@ func IsIntermediate(msg string) bool {
 	}
 	tail := msg
 	if len(tail) > 300 {
-		tail = tail[len(tail)-300:]
+		tail = textutil.TailBytes(tail, 300)
 	}
 	return intermediateRE.MatchString(tail)
 }
 
+// Stop-message tiers, in fallback order; logged so the source of each
+// announcement is visible in /tmp/voice-notify.log.
+const (
+	TierPrompt  = "prompt"
+	TierLabel   = "label"
+	TierGeneric = "generic"
+)
+
 // BuildStopMessage assembles the "少爺，…任務完成了" announcement.
 func BuildStopMessage() string {
+	msg, _ := BuildStopMessageTier()
+	return msg
+}
+
+// BuildStopMessageTier is BuildStopMessage plus which tier produced it.
+func BuildStopMessageTier() (string, string) {
 	if summary := stripEmoji(getTaskSummary()); summary != "" {
-		return "少爺，" + summary + "的任務完成了"
+		return "少爺，" + summary + "的任務完成了", TierPrompt
 	}
 	if label := stripEmoji(getLabel()); label != "" {
-		return "少爺，" + label + "任務完成了"
+		return "少爺，" + label + "任務完成了", TierLabel
 	}
-	return "少爺，任務完成了"
+	return "少爺，任務完成了", TierGeneric
 }
 
 // getTaskSummary reads (and unlinks) the one-shot task state file.
@@ -87,11 +104,16 @@ func BuildStopMessage() string {
 // File path resolution shares TaskSummaryFilePath() with the writer side so
 // reader and writer never disagree:
 //   - TMUX_PANE present → /tmp/claude-task-{pane}.txt
-//   - else CLAUDE_SESSION_ID present → /tmp/claude-task-{sid[:4]}.txt
+//   - else session id present → /tmp/claude-task-{sid[:4]}.txt
 //     (matches statusline.sh:97 ${SESSION_ID:0:4})
 //   - else → no summary, fall back to label
+//
+// The id comes from core.ClaudeSessionID(), not a raw env read: this line used
+// to look up CLAUDE_SESSION_ID, which the harness does not set, so outside
+// tmux the summary file was never found and every notification fell through to
+// the generic label.
 func getTaskSummary() string {
-	path := TaskSummaryFilePath(os.Getenv("CLAUDE_SESSION_ID"))
+	path := TaskSummaryFilePath(core.ClaudeSessionID())
 	if path == "" {
 		return ""
 	}
@@ -99,7 +121,8 @@ func getTaskSummary() string {
 	if err != nil {
 		return ""
 	}
-	_ = os.Remove(path) // one-shot cleanup
+	_ = os.Remove(path)                 // one-shot cleanup
+	_ = os.Remove(AutoMarkerPath(path)) // stale marker must not tag the next manual write as auto
 	summary := strings.TrimSpace(string(data))
 	if summary == "" {
 		return ""
@@ -142,15 +165,7 @@ func tmuxLabel(pane string) string {
 		return winName
 	}
 
-	title := tmuxDisplay(pane, "#{pane_title}")
-	title = strings.TrimLeftFunc(title, func(r rune) bool {
-		return !(isWordChar(r))
-	})
-	skip := map[string]bool{
-		"": true, "-zsh": true, "-bash": true,
-		"Claude Code": true, "Gemini CLI": true, "Codex CLI": true,
-	}
-	if title != "" && !skip[title] && !strings.Contains(title, "@") {
+	if title := titleLabel(tmuxDisplay(pane, "#{pane_title}")); title != "" {
 		return title
 	}
 
@@ -162,6 +177,29 @@ func tmuxLabel(pane string) string {
 	w := cnNumeral(winIdx)
 	p := cnNumeral(paneIdx)
 	return "視窗" + w + "面板" + p
+}
+
+// kittyGraphicsTitle matches a kitty graphics APC payload (`\e_Ga=d,d=I,i=1,q=2\e\\`)
+// that tmux stored as the pane title: tmux treats every APC string as a title,
+// and Claude Code emits these inside tmux when CLAUDE_CODE_FORCE_TERMINAL_IMAGES is on.
+var kittyGraphicsTitle = regexp.MustCompile(`^G[a-zA-Z]=\S*$`)
+
+// titleLabel turns a pane title into a speakable label, "" when unusable.
+func titleLabel(title string) string {
+	if kittyGraphicsTitle.MatchString(title) {
+		return ""
+	}
+	title = strings.TrimLeftFunc(title, func(r rune) bool {
+		return !(isWordChar(r))
+	})
+	skip := map[string]bool{
+		"": true, "-zsh": true, "-bash": true,
+		"Claude Code": true, "Antigravity CLI": true, "Codex CLI": true,
+	}
+	if title != "" && !skip[title] && !strings.Contains(title, "@") {
+		return title
+	}
+	return ""
 }
 
 func tmuxDisplay(pane, fmt string) string {

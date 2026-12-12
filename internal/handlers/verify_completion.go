@@ -4,29 +4,34 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/joneshong/hook-observatory/internal/core"
 )
 
 func init() {
+	// Critical: a gate that blocks a code agent's stop until its checks pass.
+	// Deferrable, the budget could skip it and pass unchecked work.
 	core.Register("SubagentStop", core.Entry{
 		Handler:    verifyCompletionHandle,
-		ModuleName: "verify_completion",
+		ModuleName: "stopgate",
+		Critical:   true,
 	})
 }
 
 var (
 	vcCodeAgents = map[string]bool{
-		"worker":             true,
-		"designer":           true,
-		"foreman":            true,
-		"codex-dispatcher":   true,
-		"gemini-dispatcher":  true,
-		"copilot-dispatcher": true,
+		"worker":                 true,
+		"designer":               true,
+		"foreman":                true,
+		"codex-dispatcher":       true,
+		"antigravity-dispatcher": true,
+		"copilot-dispatcher":     true,
 	}
 	vcSkipAgents = map[string]bool{
 		"explorer":          true,
@@ -128,18 +133,51 @@ func verifyCompletionHandle(eventType, _ string, _ map[string]any, rawInput stri
 
 	if iteration >= maxIter {
 		vcCleanupState(sp)
-		return core.Message(fmt.Sprintf(
-			"[verify-completion] Max iterations (%d) reached. Allowing completion — please review manually.", maxIter,
-		))
+		return core.Notice{
+			Tag:    "verify-completion",
+			Level:  core.LevelAlert,
+			Head:   fmt.Sprintf("達迭代上限 %d 次，放行", maxIter),
+			Detail: "驗證未通過就放行",
+			Action: "手動複核",
+		}.Result()
 	}
 	if elapsedMin > float64(timeoutMin) {
 		vcCleanupState(sp)
-		return core.Message(fmt.Sprintf(
-			"[verify-completion] Timeout (%dmin) reached. Allowing completion — please review manually.", timeoutMin,
-		))
+		return core.Notice{
+			Tag:    "verify-completion",
+			Level:  core.LevelAlert,
+			Head:   fmt.Sprintf("逾時 %d 分鐘，放行", timeoutMin),
+			Detail: "驗證未通過就放行",
+			Action: "手動複核",
+		}.Result()
 	}
 
-	results := vcRunVerify(commands, root)
+	parallel, _ := config["parallel"].(bool)
+	results := vcRunVerify(commands, root, parallel)
+
+	// A command that never started is a third outcome. Report it as such
+	// instead of blocking with nothing to show or passing on a check that
+	// did not happen.
+	var unrunnable []string
+	for _, r := range results {
+		if r.couldNotRun {
+			unrunnable = append(unrunnable, r.cmd)
+		}
+	}
+	if len(unrunnable) > 0 {
+		vcCleanupState(sp)
+		return core.Notice{
+			Tag:   "verify-completion",
+			Level: core.LevelAlert,
+			Head:  fmt.Sprintf("%d/%d 個驗證指令沒跑起來", len(unrunnable), len(results)),
+			// The third outcome, said out loud: folded into pass it under-
+			// reports, folded into fail it over-reports, and either way this
+			// check stops being trusted the next time it speaks.
+			Detail: "不算通過也不算失敗（hook 的 PATH 缺 binary？）：" + strings.Join(unrunnable, "、"),
+			Action: "手動跑一次確認",
+		}.Result()
+	}
+
 	allPassed := true
 	for _, r := range results {
 		if !r.passed {
@@ -187,7 +225,12 @@ func verifyCompletionHandle(eventType, _ string, _ map[string]any, rawInput stri
 type vcResult struct {
 	cmd    string
 	passed bool
-	output string
+	// couldNotRun means the command never started (binary missing from the
+	// hook's PATH, spawn error). That is neither a pass nor a failure, and
+	// folding it into either produces a false signal: into passed it hides a
+	// gate that measured nothing, into failed it blocks with an empty reason.
+	couldNotRun bool
+	output      string
 }
 
 func vcFindProjectRoot(cwd string) string {
@@ -222,6 +265,9 @@ func vcFindVerifyConfig(cwd, root string) map[string]any {
 			if v, ok := raw["timeout_minutes"].(float64); ok {
 				out["timeout_minutes"] = int(v)
 			}
+			if v, ok := raw["parallel"].(bool); ok {
+				out["parallel"] = v
+			}
 			return out
 		}
 	}
@@ -229,7 +275,10 @@ func vcFindVerifyConfig(cwd, root string) map[string]any {
 	// Priority 2: auto-detect
 	cmds := vcAutoDetect(root)
 	if len(cmds) > 0 {
-		return map[string]any{"commands": cmds, "_auto_detected": true}
+		// Parallel only with SubagentStop in tree mode: this gate blocks a code
+		// agent's stop, and three checks sharing the CPU can push a slow one past
+		// vcCmdTimeout, which reports as a failed check.
+		return map[string]any{"commands": cmds, "_auto_detected": true, "parallel": core.Cfg().TreeEnabled("SubagentStop")}
 	}
 	return nil
 }
@@ -293,25 +342,58 @@ func vcDetectPackageManager(root string) string {
 // Verification runner
 // ---------------------------------------------------------------------------
 
-func vcRunVerify(commands []string, cwd string) []vcResult {
-	results := make([]vcResult, 0, len(commands))
+func vcRunVerify(commands []string, cwd string, parallel ...bool) []vcResult {
+	active := make([]string, 0, len(commands))
 	for _, cmd := range commands {
-		args := strings.Fields(cmd)
-		if len(args) == 0 {
-			continue
+		if strings.TrimSpace(cmd) != "" {
+			active = append(active, cmd)
 		}
-		r := core.RunCmd(args, "", vcCmdTimeout, cwd)
-		passed := r != nil && r.ExitCode == 0
-		output := ""
-		if r != nil && !passed {
-			output = r.Stdout + r.Stderr
-			if len(output) > 1500 {
-				output = output[:1500] + "\n... (truncated)"
-			}
+	}
+	results := make([]vcResult, len(active))
+	if len(parallel) > 0 && parallel[0] {
+		jobs := make(chan int)
+		var workers sync.WaitGroup
+		for i := 0; i < 3 && i < len(active); i++ {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				for index := range jobs {
+					results[index] = vcRunOne(active[index], cwd)
+				}
+			}()
 		}
-		results = append(results, vcResult{cmd: cmd, passed: passed, output: output})
+		for index := range active {
+			jobs <- index
+		}
+		close(jobs)
+		workers.Wait()
+		return results
+	}
+	for index, cmd := range active {
+		results[index] = vcRunOne(cmd, cwd)
 	}
 	return results
+}
+
+func vcRunOne(cmd, cwd string) vcResult {
+	// Run through a shell, the way the command is written in .verify.json.
+	// strings.Fields turned `cd core && go vet ./...` into argv, so the only
+	// thing that executed was /usr/bin/cd — exit 0, no output — and the gate
+	// reported a pass for a check it had never run (measured 2026-08-21).
+	// goal_gate.go does the same thing correctly.
+	r := core.RunCmd([]string{"/bin/sh", "-c", cmd}, "", vcCmdTimeout, cwd)
+	if r == nil {
+		return vcResult{cmd: cmd, couldNotRun: true}
+	}
+	passed := r.ExitCode == 0
+	output := ""
+	if !passed {
+		output = r.Stdout + r.Stderr
+		if len(output) > 1500 {
+			output = textutil.ClipBytes(output, 1500) + "\n... (truncated)"
+		}
+	}
+	return vcResult{cmd: cmd, passed: passed, output: output}
 }
 
 // ---------------------------------------------------------------------------

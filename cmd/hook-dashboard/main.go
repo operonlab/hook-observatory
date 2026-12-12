@@ -7,8 +7,8 @@
 // MVP (Phase 1 vertical slice 2026-05-16):
 //   - In-memory aggregation from spool jsonl on each request (no DB yet)
 //   - Endpoints: /api/health /api/stats/summary /api/stats/all
-//                /api/stats/by-event /api/stats/by-tool /api/stats/by-session
-//                /api/stats/timeline /api/events
+//     /api/stats/by-event /api/stats/by-tool /api/stats/by-session
+//     /api/stats/timeline /api/events
 //   - Single embedded vanilla HTML page with table + stats cards
 //
 // Roadmap (HANDOFF.md):
@@ -116,9 +116,9 @@ func loadEvents(spoolDir string) ([]event, error) {
 // ── Aggregations ─────────────────────────────────────────────
 
 type summaryStats struct {
-	Total           int `json:"total"`
-	Today           int `json:"today"`
-	UniqueSessions  int `json:"unique_sessions"`
+	Total          int `json:"total"`
+	Today          int `json:"today"`
+	UniqueSessions int `json:"unique_sessions"`
 }
 
 type eventTypeStats struct {
@@ -294,10 +294,10 @@ func newHandler(spoolDir string) http.Handler {
 			}
 		}
 		writeJSON(w, 200, map[string]interface{}{
-			"status":                  "ok",
-			"spool_dir":               spoolDir,
-			"total_events_processed":  0,
-			"pending_files":           pending,
+			"status":                 "ok",
+			"spool_dir":              spoolDir,
+			"total_events_processed": 0,
+			"pending_files":          pending,
 		})
 	})
 

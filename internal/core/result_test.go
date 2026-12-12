@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestMergePriority(t *testing.T) {
 	a := &accumulator{}
@@ -19,11 +22,43 @@ func TestMergePriority(t *testing.T) {
 	}
 }
 
+// Two critical Stop handlers can both block in the same dispatch (goal_gate's
+// continuation + review_gate's uncommitted-changes veto). init() order inside
+// package handlers is filename order, so the later block used to overwrite the
+// earlier reason and the model never saw it. Reasons must accumulate.
+func TestMergeBlockReasonsAccumulate(t *testing.T) {
+	a := &accumulator{}
+	a.merge(Block("first"))
+	a.merge(Block("second"))
+	if a.Decision != "block" {
+		t.Fatalf("expected block, got %q", a.Decision)
+	}
+	if !strings.Contains(a.Reason, "first") || !strings.Contains(a.Reason, "second") {
+		t.Fatalf("both reasons must survive the merge, got %q", a.Reason)
+	}
+}
+
+// An empty reason must not inject blank separators into the merged text.
+func TestMergeBlockReasonsSkipEmpty(t *testing.T) {
+	a := &accumulator{}
+	a.merge(HookResult{Decision: "block"})
+	a.merge(Block("only"))
+	if a.Reason != "only" {
+		t.Fatalf("expected %q, got %q", "only", a.Reason)
+	}
+	a2 := &accumulator{}
+	a2.merge(Block("only"))
+	a2.merge(HookResult{Decision: "block"})
+	if a2.Reason != "only" {
+		t.Fatalf("expected %q, got %q", "only", a2.Reason)
+	}
+}
+
 func TestMergeMessages(t *testing.T) {
 	a := &accumulator{}
 	a.merge(Message("one"))
 	a.merge(Message("two"))
-	if len(a.Messages) != 2 || a.Messages[0] != "one" || a.Messages[1] != "two" {
+	if len(a.Messages) != 2 || a.Messages[0].Text != "one" || a.Messages[1].Text != "two" {
 		t.Fatalf("messages not accumulated: %v", a.Messages)
 	}
 }

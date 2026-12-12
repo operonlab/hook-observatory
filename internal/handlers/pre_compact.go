@@ -14,8 +14,8 @@ package handlers
 // preemptive-compaction approach). Pressure signals are already handled by
 // context_relay.go. This handler focuses on durable state persistence.
 //
-// NOT registered in this file — call RegisterPreCompact() from doc.go or
-// init() once the hook is confirmed stable. See doc.go for wiring guidance.
+// Registered by init() below, which delegates to RegisterPreCompact() so tests
+// can re-register after core.Reset().
 
 import (
 	"encoding/json"
@@ -138,7 +138,7 @@ func RegisterPreCompact() {
 	core.Register("PreCompact", core.Entry{
 		Handler:    preCompactHandle,
 		Critical:   false,
-		ModuleName: "pre_compact",
+		ModuleName: "sessionflow",
 	})
 }
 

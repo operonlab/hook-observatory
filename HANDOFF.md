@@ -83,9 +83,9 @@ Available helpers:
 
 | Agent | Scope | Handlers | Est. hours |
 |-------|-------|----------|-----------:|
-| **A — high-freq / regex** | Critical hot path, pure logic | `secret_scan`, `skill_security`, `rtk_rewrite`, `verify_commit`, `agent_naming`, `plan_impl_gate` | 12–18 |
+| **A — high-freq / regex** | Critical hot path, pure logic | `secret_scan`, `skill_security`, `rtk_rewrite`, `verify_commit`, `agent_naming`, `plan_impl_notice` | 12–18 |
 | **B — IO / subprocess** | File state + external CLI | `auto_format`, `context_inject`, `cleanup_versions`, `claudemd_suggest`, `review_gate`, `schedule_sync`, `session_channel`, `session_pipeline`, `session_namer`, `utility_watchdog`, `instinct_distiller`, `attitude_signal` | 18–26 |
-| **C — HTTP / integrations** | LLM + HTTP clients + Redis | `anvil_telemetry`, `annotate_insight_hook`, `context_relay`, `memory_sync`, `pm_autopilot`, `read_edit_ratio`, `relay_signal`, `sentinel_notify`, `verify_completion`, `external`, `issue_sync` | 20–30 |
+| **C — HTTP / integrations** | LLM + HTTP clients + Redis | `anvil_telemetry`, `context_relay`, `memory_sync`, `pm_autopilot`, `relay_signal`, `sentinel_notify`, `verify_completion`, `external` | 20–30 |
 | **D (after C)** | Boss fight | `context_supervisor` (1002 LOC, LLM + embedding + 3-layer heuristic) | 25–40 |
 
 ### Rules for Stage 2 agents
@@ -104,11 +104,11 @@ These shared `internal/clients/` packages don't exist yet — whoever needs them
 
 | Client | First needed by | Shape |
 |--------|-----------------|-------|
-| `clients/litellm.go` | `annotate_insight_hook`, `context_supervisor` | POST to `http://127.0.0.1:4000`, streaming off |
+| `clients/litellm.go` | `context_supervisor` | POST to `http://127.0.0.1:4000`, streaming off |
 | `clients/embedding.go` | `context_supervisor` | subprocess pipe to `~/.venvs/omlx/embed_worker.py` |
-| `clients/memvault.go` | `annotate_insight_hook`, `memory_sync` | HTTP wrapper around `libs/sdk-client/memvault` |
+| `clients/memvault.go` | `memory_sync` | HTTP wrapper around `libs/sdk-client/memvault` |
 | `clients/redis.go` | `relay_signal` | `github.com/redis/go-redis/v9` thin wrapper |
-| `clients/github.go` | `pm_autopilot`, `issue_sync` | `gh` CLI subprocess, parse JSON output |
+| `clients/github.go` | `pm_autopilot` | `gh` CLI subprocess, parse JSON output |
 
 ## Deployment (Stage 3 only — don't do this yet)
 

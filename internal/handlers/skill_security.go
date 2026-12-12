@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"github.com/joneshong/hook-observatory/internal/textutil"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,7 +15,8 @@ func init() {
 		Matcher:    "Write|Edit",
 		Handler:    skillSecurityHandle,
 		Critical:   true,
-		ModuleName: "skill_security",
+		Parallel:   true, // audit2 2026-12-10: reads input only, no shared writes
+		ModuleName: "safety",
 	})
 }
 
@@ -220,7 +222,7 @@ func ssecScanContent(content string) []ssecFinding {
 				cat := p.description[:2]
 				preview := stripped
 				if len(preview) > 120 {
-					preview = preview[:120]
+					preview = textutil.ClipBytes(preview, 120)
 				}
 				findings = append(findings, ssecFinding{lineNum, cat, p.description, preview})
 			}
@@ -232,7 +234,7 @@ func ssecScanContent(content string) []ssecFinding {
 				cat := p.description[:2]
 				preview := stripped
 				if len(preview) > 120 {
-					preview = preview[:120]
+					preview = textutil.ClipBytes(preview, 120)
 				}
 				findings = append(findings, ssecFinding{lineNum, cat, p.description, preview})
 			}

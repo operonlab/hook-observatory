@@ -6,6 +6,12 @@
 > stayed out of parity baseline (line 57) and was eventually abandoned
 > rather than ported.
 
+> **2026-07-19 update**: the Python fallback (panic → exec `dispatcher.py`)
+> has been removed entirely (`acb1e721`) — the panic path now writes `{}` +
+> exit 0 inline. All fallback-related descriptions below (Python fallback
+> armed, kill switch, safety net item 1) are historical record of the
+> Stage 3 rollout, not current behavior.
+
 > Status: Binary installed, shadow 100% match, Python fallback armed
 > Date: 2026-04-17
 

@@ -27,41 +27,28 @@ spool_batch_size: 100
 # integrations: need external services (disabled by default)
 handlers:
   core:
-    agent_naming: true
-    bash_safety: true
-    auto_format: true
-    secret_scan: true
-    skill_security: true
-    verify_commit: true
-    verify_completion: true
-    review_gate: true
-    observability: true
-    plan_impl_gate: true
-    rtk_rewrite: false         # needs `rtk` binary
+    safety: true               # bash 封鎖 / secret 掃描 / skill 檢查 / commit 驗證閘
+    stopgate: true             # 收工前檢查：review / goal / grounding / confidence / subagent 完成
+    rewrite: true              # 寫入前後的改寫：格式化、rtk、artifact 名稱、agent 命名
+    doc_swap: true             # 受管文件 rewrite-and-swap：mv 要 receipt、整檔 Write 擋、純增 Edit 警告
 
   workflow:
+    briefing: true             # SessionStart 開場報告：模型升級、revert、CLAUDE.md 待審、工具提案
+    distill: true              # SessionEnd 知識萃取：CLAUDE.md 建議、instinct、memory 同步、態度訊號
+    maintenance: true          # 清舊版本、孤兒產物、排程同步
+    sessionflow: true          # session 命名 / 遮罩 / 管線 / context 注入與轉場 / pre-compact
+    plan_impl_notice: true     # ExitPlanMode 後的實作提醒（注入訊息，不擋）
     pm_autopilot: false        # needs `gh` CLI + github.repo
-    context_inject: true
-    context_relay: true
-    claudemd_suggest: true
-    claudemd_writer: true       # SessionEnd: raw-blocks -> Haiku reflect -> pending
-    cleanup_versions: true
-    utility_watchdog: true
+    deckcast: false            # needs deckcast/gates/ship.py
+    caption_ship: true         # 傳 mp4 給 owner／上傳 YT 前：字幕沒分段、旁邊沒字幕檔也沒 .nocaptions 就擋
 
   integrations:
-    voice_notify: false        # needs TTS service or edge-tts
+    notify: false              # 給人的通知：TTS + cmux 兩個 sink
+    telemetry: false           # observability spool / anvil / agent registry / 成本 / commit ledger
+    relay: false               # tmux relay 釋放訊號 + session-channel
     sentinel_notify: false     # needs Sentinel station
-    anvil_telemetry: false     # needs Anvil station
-    session_channel: false     # needs Session Channel station
-    memory_sync: false         # needs Memvault service
-    session_pipeline: false    # needs Session Pipeline service
-    session_cost: true         # standalone JSONL, no deps
-    session_namer: false       # needs Haiku API
-    instinct_distiller: false  # needs instinct pipeline
-    attitude_signal: false     # needs corrections pipeline
-    relay_signal: false        # needs tmux
-    schedule_sync: false       # needs schedules/ dir
     external: false            # needs memvault scripts
+
 
 # ─── Tools ─────────────────────────────────────────────────────
 # "auto" = find in PATH; or set explicit absolute path
@@ -76,6 +63,7 @@ tools:
 # ─── Dispatcher ────────────────────────────────────────────────
 dispatcher:
   blocking_budget_ms: 5000
+  tree_events: []              # opt in by event; HOOK_OBS_TREE_EVENTS overrides this list
   hook_timeouts:
     PreToolUse: 20
     PostToolUse: 35
@@ -101,7 +89,7 @@ services:
 github:
   repo: ""                     # e.g., "owner/repo"
 
-# ─── TTS (for voice_notify) ───────────────────────────────────
+# ─── TTS (for integrations.notify) ───────────────────────────────────
 tts:
   voice: "zh-CN-YunjianNeural"
   rate: "+20%"

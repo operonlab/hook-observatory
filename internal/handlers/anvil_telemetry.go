@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 	"io"
 	"net/http"
 	"os"
@@ -17,7 +18,7 @@ import (
 func init() {
 	entry := core.Entry{
 		Handler:    anvilTelemetryHandle,
-		ModuleName: "anvil_telemetry",
+		ModuleName: "telemetry",
 	}
 	core.Register("UserPromptSubmit", entry)
 	core.Register("PostToolUse", entry)
@@ -70,6 +71,13 @@ func init() {
 		home, _ := os.UserHomeDir()
 		root = filepath.Join(home, "workshop", "stations", "hook-observatory")
 	}
+	anvilLoadRegistry(root)
+}
+
+// anvilLoadRegistry reads <root>/assets/tool_registry.json. Tests call it with
+// the checkout's own root when the default one (the upstream monorepo path)
+// does not exist, as in a fresh clone of the published repo.
+func anvilLoadRegistry(root string) {
 	regPath := filepath.Join(root, "assets", "tool_registry.json")
 	if data, err := os.ReadFile(regPath); err == nil {
 		var reg struct {
@@ -90,6 +98,11 @@ func init() {
 }
 
 func anvilSpoolDir() string {
+	// ANVIL_SPOOL_DIR exists so tests can redirect the spool away from the
+	// live pending.jsonl (fake records would otherwise sync into the anvil DB).
+	if d := os.Getenv("ANVIL_SPOOL_DIR"); d != "" {
+		return d
+	}
 	dataDir := core.Cfg().GetPath("data_dir")
 	if dataDir != "" {
 		return filepath.Join(dataDir, "anvil-telemetry")
@@ -162,6 +175,14 @@ func anvilParseContext(rawInput string) map[string]any {
 		return data
 	}
 	return parsed
+}
+
+// anvilTruncate caps error_message summaries at n bytes without splitting runes.
+func anvilTruncate(s string, n int) string {
+	if len(s) > n {
+		return textutil.ClipBytes(s, n)
+	}
+	return s
 }
 
 func anvilPostToAPI(endpoint string, payload map[string]any) bool {
@@ -263,6 +284,8 @@ func anvilHandleSkill(toolInput map[string]any, rawInput string) core.HookResult
 	}
 	data := anvilParseContext(rawInput)
 	toolResponse, _ := data["tool_response"].(map[string]any)
+	// success here = skill loaded into context, NOT task outcome; real outcomes
+	// are backfilled by ws-anvil-outcome-backfill.
 	success := true
 	var errMsg interface{}
 	if toolResponse != nil {
@@ -307,12 +330,23 @@ func anvilHandleMCP(toolInput map[string]any, rawInput string) core.HookResult {
 		return core.Allow()
 	}
 	data := anvilParseContext(rawInput)
+	// mcpproxy collapses the JSON-RPC isError flag into the tool_response SHAPE
+	// before it reaches PostToolUse: a list of content blocks = success, a bare
+	// error string = failure. (Raw spool MCP events were 100% list on success;
+	// the bare-string failure form was captured 3x at the transcript layer.)
+	success := true
+	var errMsg interface{}
+	if s, isStr := data["tool_response"].(string); isStr {
+		success = false
+		errMsg = anvilTruncate(s, 200)
+	}
 	anvilSend(map[string]any{
 		"skill_name":       station,
 		"session_id":       data["session_id"],
 		"agent_model":      data["agent_model"],
 		"tool_use_id":      data["tool_use_id"],
-		"success":          true,
+		"success":          success,
+		"error_message":    errMsg,
 		"tool_calls_count": 1,
 		"category":         "mcp",
 		"payload": map[string]any{
@@ -346,20 +380,37 @@ func anvilHandleCLI(toolInput map[string]any, rawInput string) core.HookResult {
 	}
 	cmdTrunc := cmd
 	if len(cmdTrunc) > 200 {
-		cmdTrunc = cmdTrunc[:200]
+		cmdTrunc = textutil.ClipBytes(cmdTrunc, 200)
+	}
+	// Bash PostToolUse carries no authoritative exit/success signal: the raw hook
+	// payload has no exit_code / is_error / success key anywhere, and a live smoke
+	// test confirmed a genuinely-failing standalone command (exit!=0) emits NO
+	// PostToolUse at all — only exit-0 successes reach this handler. The one failure
+	// shape ever seen (transcript layer) is the wrapped string "Error: Exit code N";
+	// honor it defensively, otherwise tag signal=none so consumers know CLI success
+	// is unverified rather than proven.
+	success := true
+	var errMsg interface{}
+	signal := "none"
+	if s, isStr := data["tool_response"].(string); isStr && strings.Contains(s, "Error: Exit code") {
+		success = false
+		errMsg = anvilTruncate(s, 200)
+		signal = "string-error"
 	}
 	anvilSend(map[string]any{
 		"skill_name":       station,
 		"session_id":       data["session_id"],
 		"agent_model":      data["agent_model"],
 		"tool_use_id":      data["tool_use_id"],
-		"success":          true,
+		"success":          success,
+		"error_message":    errMsg,
 		"tool_calls_count": 1,
 		"category":         "cli",
 		"payload": map[string]any{
 			"tool":    subcommand,
 			"command": cmdTrunc,
 			"cwd":     data["cwd"],
+			"signal":  signal,
 		},
 	})
 	return core.Allow()
@@ -421,7 +472,11 @@ func anvilSyncPendingInProc() {
 
 		sent := false
 		if base != "" && (strings.HasPrefix(base, "http://") || strings.HasPrefix(base, "https://")) {
-			// Build payload matching Python's post_to_anvil()
+			// Re-POST the spooled entry, forwarding category + tool_use_id that the
+			// spool captured. The API only auto-classifies when category is absent
+			// (→ "unknown" for plugin/built-in skills with no ~/.claude/skills entry)
+			// and dedups on tool_use_id; dropping either is what leaked the
+			// category=unknown / duplicate invocation rows this sync used to produce.
 			payload := map[string]any{
 				"skill_name":       entry["skill_name"],
 				"session_id":       entry["session_id"],
@@ -430,6 +485,8 @@ func anvilSyncPendingInProc() {
 				"error_message":    entry["error_message"],
 				"tool_calls_count": entry["tool_calls_count"],
 				"payload":          entry["payload"],
+				"category":         entry["category"],
+				"tool_use_id":      entry["tool_use_id"],
 			}
 			data, err := json.Marshal(payload)
 			if err == nil {

@@ -11,10 +11,10 @@ package handlers
 // All are deferrable. Any error → fail-open (core.Allow()).
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 	"io"
 	"net/http"
 	"os"
@@ -32,10 +32,16 @@ import (
 var recallEndpoint = portregistry.URL("core", "/api/memvault/recall/text", 10000)
 
 func init() {
+	// cascade recall 自動注入已恢復 (2026-06-17)。
+	// 已加防護：(a) builder.py 組裝時過濾 __quarantined__ tag 的 block（主防線）；
+	//           (b) relevance floor 0.5 擋低分記憶（輔助）；
+	//           (c) background wrapper 標記注入為背景記憶非當前指令。
+	// 原因：UserPromptSubmit push 比 pull 更低延遲，且防護已補齊。
 	core.Register("UserPromptSubmit", core.Entry{
 		Matcher:    "",
 		Handler:    externalRecall,
 		Critical:   false,
+		Parallel:   true, // HTTP POST to Core + its own recall-hook.log; no other UserPromptSubmit handler reads either
 		ModuleName: "external",
 	})
 	core.Register("PostToolUse", core.Entry{
@@ -47,6 +53,12 @@ func init() {
 	core.Register("PreCompact", core.Entry{
 		Matcher:    "",
 		Handler:    externalProgressiveExtract,
+		Critical:   false,
+		ModuleName: "external",
+	})
+	core.Register("SessionStart", core.Entry{
+		Matcher:    "",
+		Handler:    handoffSessionStart,
 		Critical:   false,
 		ModuleName: "external",
 	})
@@ -68,26 +80,89 @@ func memvaultScripts() string {
 //
 // The old Python version forked `python3 recall.py` and piped stdin; that
 // logic now lives server-side in core/src/modules/memvault/recall_text.
-// Any error is fail-open (core.Allow()).
+// Any error is fail-open (core.Allow()), but every call leaves one line in the
+// recall log: from the outside "core is down" and "nothing relevant to inject"
+// look identical (no injection), so only the log can tell them apart.
 func externalRecall(_, _ string, _ map[string]any, rawInput string) core.HookResult {
 	if strings.TrimSpace(rawInput) == "" {
 		return core.Allow()
 	}
+	t0 := time.Now()
+	outboundInput := rawInput
+	if entrypoint := os.Getenv("CLAUDE_CODE_ENTRYPOINT"); entrypoint != "" {
+		var input map[string]any
+		if err := json.Unmarshal([]byte(rawInput), &input); err == nil && input != nil {
+			input["entrypoint"] = entrypoint
+			if encoded, err := json.Marshal(input); err == nil {
+				outboundInput = string(encoded)
+			}
+		}
+	}
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Post(recallEndpoint, "application/json", strings.NewReader(rawInput))
+	resp, err := core.PostInternalJSON(client, recallEndpoint, strings.NewReader(outboundInput))
 	if err != nil {
+		recallLog(t0, "error", "connect", 0, 0, err)
 		return core.Allow()
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		_, _ = io.Copy(io.Discard, resp.Body)
+		recallLog(t0, "error", "http_status", resp.StatusCode, 0, nil)
 		return core.Allow()
 	}
 	body, err := io.ReadAll(resp.Body)
-	if err != nil || len(bytes.TrimSpace(body)) == 0 {
+	if err != nil {
+		recallLog(t0, "error", "read_body", resp.StatusCode, 0, err)
 		return core.Allow()
 	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		recallLog(t0, "empty", "", resp.StatusCode, 0, nil)
+		return core.Allow()
+	}
+	recallLog(t0, "ok", "", resp.StatusCode, len(body), nil)
 	return core.TextResult(string(body))
+}
+
+// recallLog appends one JSONL line per recall call. Logging must never affect
+// the hook, so every failure here is ignored.
+// ponytail: unbounded append (~150 B/turn), add rotation if the file passes ~50 MB.
+func recallLog(t0 time.Time, outcome, kind string, status, bytesOut int, err error) {
+	path := os.Getenv("MEMVAULT_RECALL_LOG")
+	if path == "" {
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return
+		}
+		path = filepath.Join(home, "Claude", "memvault", "logs", "recall-hook.log")
+	}
+	rec := map[string]any{
+		"ts":      time.Now().UTC().Format(time.RFC3339),
+		"outcome": outcome,
+		"ms":      time.Since(t0).Milliseconds(),
+	}
+	if kind != "" {
+		rec["kind"] = kind
+	}
+	if status != 0 {
+		rec["status"] = status
+	}
+	if bytesOut != 0 {
+		rec["bytes"] = bytesOut
+	}
+	if err != nil {
+		rec["err"] = err.Error()
+	}
+	line, merr := json.Marshal(rec)
+	if merr != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	f, ferr := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if ferr != nil {
+		return
+	}
+	_, _ = f.Write(append(line, '\n'))
+	_ = f.Close()
 }
 
 // externalSkillTracker is a Go in-process port of skill_tracker.py.
@@ -184,12 +259,12 @@ func skillTrackerInProc(rawInput string) {
 		if skillTrackerKnowledgeSkills[skillName] {
 			cleanResp := rawResponse
 			if len(cleanResp) > 2000 {
-				cleanResp = cleanResp[:2000]
+				cleanResp = textutil.ClipBytes(cleanResp, 2000)
 			}
 			if len(cleanResp) > 200 {
 				topicPreview := cleanResp
 				if len(topicPreview) > 80 {
-					topicPreview = topicPreview[:80]
+					topicPreview = textutil.ClipBytes(topicPreview, 80)
 				}
 				topicPreview = strings.ReplaceAll(topicPreview, "\n", " ")
 
@@ -265,7 +340,7 @@ func skillTrackerExtractName(toolInput map[string]any) string {
 // skillTrackerPost sends a JSON POST and returns the HTTP status code (0 on error).
 func skillTrackerPost(url string, body []byte, timeout time.Duration) int {
 	client := &http.Client{Timeout: timeout}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+	resp, err := core.PostInternalJSON(client, url, bytes.NewReader(body))
 	if err != nil {
 		return 0
 	}
@@ -288,350 +363,34 @@ func skillTrackerLog(msg string) {
 	}
 }
 
-// externalProgressiveExtract runs the progressive extraction in-process (Go goroutine).
-// Previously this spawned a Python subprocess via: sh -c "cat tmpfile | python3 extract_progressive.py"
-// Now it runs entirely in Go — same logic, no Python fork, no temp file, no shell overhead.
+// externalProgressiveExtract starts a detached card generator before this hook exits.
 func externalProgressiveExtract(_, _ string, _ map[string]any, rawInput string) core.HookResult {
-	go progressiveExtractInProc(rawInput)
+	var payload struct {
+		SessionID      string `json:"session_id"`
+		TranscriptPath string `json:"transcript_path"`
+	}
+	if json.Unmarshal([]byte(rawInput), &payload) != nil || !hcValidID(payload.SessionID) || payload.TranscriptPath == "" {
+		return core.Allow()
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		hcLog("error", "spawn: executable: "+err.Error())
+		return core.Allow()
+	}
+	cmd := handoffSpawnCommand(binary, payload.SessionID, payload.TranscriptPath)
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		hcLog("error", "spawn: devnull: "+err.Error())
+		return core.Allow()
+	}
+	defer null.Close()
+	cmd.Stdin = null
+	cmd.Stdout = null
+	cmd.Stderr = null
+	if err := cmd.Start(); err != nil {
+		hcLog("error", "spawn: start: "+err.Error())
+	}
 	return core.Allow()
-}
-
-// ---------------------------------------------------------------------------
-// extract_progressive in-process implementation
-// Mirrors ~/workshop/mcp/memvault/scripts/extract_progressive.py (303 lines)
-// ---------------------------------------------------------------------------
-
-func progressiveExtractInProc(rawInput string) {
-	home, _ := os.UserHomeDir()
-	logDir := filepath.Join(home, "Claude", "memvault", "logs")
-	_ = os.MkdirAll(logDir, 0o755)
-	logFile := filepath.Join(logDir, "progressive.log")
-
-	progressiveLog := func(msg string) {
-		ts := time.Now().Format("2006-01-02 15:04:05")
-		line := fmt.Sprintf("[progressive] %s %s\n", ts, msg)
-		fmt.Fprint(os.Stderr, line)
-		if f, err := os.OpenFile(logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			_, _ = f.WriteString(line)
-			f.Close()
-		}
-	}
-
-	// 1. Parse stdin JSON
-	var input map[string]any
-	if err := json.Unmarshal([]byte(rawInput), &input); err != nil {
-		progressiveLog(fmt.Sprintf("Invalid JSON input: %v", err))
-		return
-	}
-
-	sessionID, _ := input["session_id"].(string)
-	transcriptPath, _ := input["transcript_path"].(string)
-	trigger, _ := input["trigger"].(string)
-	if trigger == "" {
-		trigger = "unknown"
-	}
-	sessionID = strings.TrimSpace(sessionID)
-	transcriptPath = strings.TrimSpace(transcriptPath)
-
-	if sessionID == "" || transcriptPath == "" {
-		progressiveLog("Missing session_id or transcript_path, skipping.")
-		return
-	}
-
-	if _, err := os.Stat(transcriptPath); err != nil {
-		progressiveLog(fmt.Sprintf("Transcript not found: %s", transcriptPath))
-		return
-	}
-
-	progressiveLog(fmt.Sprintf("PreCompact trigger=%s session=%s", trigger, sessionID))
-
-	// 2. Read transcript — lightweight (text only, no tool results)
-	conversationLines, lineCount, err := progressiveReadTranscript(transcriptPath)
-	if err != nil {
-		progressiveLog(fmt.Sprintf("Error reading transcript: %v", err))
-		return
-	}
-	if lineCount < 4 {
-		progressiveLog(fmt.Sprintf("Only %d messages, too short for progressive extraction.", lineCount))
-		return
-	}
-
-	// 3. Load prior progressive state
-	progressiveDir := filepath.Join(home, "Claude", "memvault", "progressive")
-	_ = os.MkdirAll(progressiveDir, 0o755)
-	stateFile := filepath.Join(progressiveDir, sessionID+".json")
-
-	type progressiveState struct {
-		SessionID       string   `json:"session_id"`
-		LineCount       int      `json:"line_count"`
-		Observations    []string `json:"observations"`
-		UpdatedAt       string   `json:"updated_at"`
-		CompactionCount int      `json:"compaction_count"`
-	}
-
-	var priorState *progressiveState
-	priorLineCount := 0
-	if data, err := os.ReadFile(stateFile); err == nil {
-		var ps progressiveState
-		if err := json.Unmarshal(data, &ps); err == nil {
-			priorState = &ps
-			priorLineCount = ps.LineCount
-		}
-	}
-
-	newLines := lineCount - priorLineCount
-	if newLines < 4 {
-		progressiveLog(fmt.Sprintf("Only %d new messages since last progressive, skipping.", newLines))
-		return
-	}
-
-	// 4. Build progressive prompt (mirrors Python prompt exactly)
-	conversation := strings.Join(conversationLines, "\n")
-	// Truncate to 30K chars (take tail — most recent content)
-	if len(conversation) > 30000 {
-		conversation = conversation[len(conversation)-30000:]
-		if nl := strings.Index(conversation, "\n"); nl != -1 {
-			conversation = conversation[nl+1:]
-		}
-	}
-
-	priorObservations := ""
-	if priorState != nil && len(priorState.Observations) > 0 {
-		var obs []string
-		for _, o := range priorState.Observations {
-			obs = append(obs, "- "+o)
-		}
-		priorObservations = strings.Join(obs, "\n")
-	}
-
-	priorSection := ""
-	if priorObservations != "" {
-		priorSection = "\n## 先前已記錄的觀察（不要重複這些）\n" + priorObservations
-	}
-
-	prompt := "你是對話記憶的中途快照員。這是一個進行中的 Claude Code session，即將壓縮對話。\n" +
-		"在壓縮前，快速記錄到目前為止值得記住的觀察點。\n\n" +
-		"## 任務\n" +
-		"從對話中提煉 3-8 個簡短觀察（每條 1-2 句話）。聚焦：\n" +
-		"1. 使用者做了什麼技術決策？為什麼？\n" +
-		"2. 遇到了什麼問題？如何解決？\n" +
-		"3. 使用者表達了什麼偏好？\n\n" +
-		"## 規則\n" +
-		"- 每條觀察精簡有力（不超過 80 字）\n" +
-		"- 保留具體的：檔案路徑、函數名、版本號、指令\n" +
-		"- 不要重複已有的觀察\n" +
-		"- 如果沒有值得記住的內容，回傳 {\"skip\": true}\n" +
-		priorSection + "\n\n" +
-		"## 輸出格式（JSON，不加 code fence）\n" +
-		"{\n" +
-		"  \"observations\": [\n" +
-		"    \"觀察 1：具體的技術發現或決策\",\n" +
-		"    \"觀察 2：遇到的問題和解法\"\n" +
-		"  ]\n" +
-		"}\n\n" +
-		"---\n\n" +
-		"對話（到目前為止）：\n\n" +
-		conversation
-
-	// 5. Call LLM via claude CLI
-	progressiveModel := os.Getenv("MEMVAULT_PROGRESSIVE_MODEL")
-	if progressiveModel == "" {
-		progressiveModel = "haiku"
-	}
-	progressiveLog(fmt.Sprintf("Calling Claude (%s) for progressive extraction ...", progressiveModel))
-
-	env := os.Environ()
-	// Remove CLAUDECODE to avoid recursion; skip recall to prevent loop
-	filteredEnv := env[:0]
-	for _, e := range env {
-		if strings.HasPrefix(e, "CLAUDECODE=") {
-			continue
-		}
-		filteredEnv = append(filteredEnv, e)
-	}
-	filteredEnv = sessionNamerReplaceEnv(filteredEnv, "MEMVAULT_SKIP_RECALL", "1")
-	// Suppress voicenotify TTS in the spawned `claude -p` sub-session — its
-	// Stop hook would otherwise read the system-prompt opening
-	// ("你是對話記憶的中途快照員 …") aloud as the master pane's task summary.
-	filteredEnv = sessionNamerReplaceEnv(filteredEnv, "CLAUDE_VOICE", "0")
-
-	t0 := time.Now()
-	r := core.RunCmdWithEnv(
-		[]string{"claude", "-p", "--model", progressiveModel},
-		prompt, 60*time.Second, "", filteredEnv,
-	)
-	elapsed := time.Since(t0)
-
-	if r == nil || r.ExitCode != 0 {
-		progressiveLog(fmt.Sprintf("Claude call failed (exit %d) in %.1fs.", func() int {
-			if r == nil {
-				return -1
-			}
-			return r.ExitCode
-		}(), elapsed.Seconds()))
-		return
-	}
-
-	output := strings.TrimSpace(r.Stdout)
-	progressiveLog(fmt.Sprintf("Claude returned in %.1fs (%d chars).", elapsed.Seconds(), len(output)))
-
-	if output == "" {
-		progressiveLog("Empty response, skipping.")
-		return
-	}
-
-	// 6. Strip code fences
-	if strings.HasPrefix(output, "```") {
-		lines := strings.Split(output, "\n")
-		if len(lines) > 0 && strings.HasPrefix(lines[0], "```") {
-			lines = lines[1:]
-		}
-		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
-			lines = lines[:len(lines)-1]
-		}
-		output = strings.Join(lines, "\n")
-	}
-
-	// 7. Extract JSON
-	jsonStart := strings.Index(output, "{")
-	jsonEnd := strings.LastIndex(output, "}") + 1
-	if jsonStart == -1 || jsonEnd <= jsonStart {
-		progressiveLog("No JSON found in response.")
-		return
-	}
-	jsonStr := output[jsonStart:jsonEnd]
-
-	var data struct {
-		Skip         bool     `json:"skip"`
-		Observations []string `json:"observations"`
-	}
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
-		progressiveLog(fmt.Sprintf("JSON parse failed: %v", err))
-		return
-	}
-
-	if data.Skip {
-		progressiveLog("LLM says skip — nothing worth noting.")
-		return
-	}
-	if len(data.Observations) == 0 {
-		progressiveLog("No observations returned.")
-		return
-	}
-
-	// 8. Merge with prior observations, cap at 20
-	var allObs []string
-	if priorState != nil {
-		allObs = append(allObs, priorState.Observations...)
-	}
-	allObs = append(allObs, data.Observations...)
-	if len(allObs) > 20 {
-		allObs = allObs[len(allObs)-20:]
-	}
-
-	compactionCount := 1
-	if priorState != nil {
-		compactionCount = priorState.CompactionCount + 1
-	}
-
-	newState := progressiveState{
-		SessionID:       sessionID,
-		LineCount:       lineCount,
-		Observations:    allObs,
-		UpdatedAt:       time.Now().UTC().Format("2006-01-02T15:04:05Z"),
-		CompactionCount: compactionCount,
-	}
-
-	stateBytes, err := json.MarshalIndent(newState, "", "  ")
-	if err != nil {
-		progressiveLog(fmt.Sprintf("Failed to marshal state: %v", err))
-		return
-	}
-	if err := os.WriteFile(stateFile, stateBytes, 0o644); err != nil {
-		progressiveLog(fmt.Sprintf("Failed to save state: %v", err))
-		return
-	}
-
-	priorCount := 0
-	if priorState != nil {
-		priorCount = len(priorState.Observations)
-	}
-	progressiveLog(fmt.Sprintf("Saved %d new + %d prior = %d total observations.",
-		len(data.Observations), priorCount, len(allObs)))
-}
-
-// progressiveReadTranscript reads a JSONL transcript and returns conversation lines
-// and total message count. Mirrors Python's transcript reading loop.
-func progressiveReadTranscript(transcriptPath string) ([]string, int, error) {
-	f, err := os.Open(transcriptPath)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close()
-
-	var lines []string
-	lineCount := 0
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 2*1024*1024), 2*1024*1024)
-	for scanner.Scan() {
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		var entry map[string]any
-		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-			continue
-		}
-		entryType, _ := entry["type"].(string)
-		if entryType != "user" && entryType != "assistant" {
-			continue
-		}
-		message, _ := entry["message"].(map[string]any)
-		if message == nil {
-			continue
-		}
-		content := message["content"]
-		lineCount++
-
-		role := "USER"
-		if entryType == "assistant" {
-			role = "ASSISTANT"
-		}
-
-		switch c := content.(type) {
-		case string:
-			if strings.TrimSpace(c) != "" {
-				lines = append(lines, role+": "+c)
-			}
-		case []any:
-			var parts []string
-			for _, item := range c {
-				itemMap, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				itemType, _ := itemMap["type"].(string)
-				switch itemType {
-				case "text":
-					if text, ok := itemMap["text"].(string); ok && strings.TrimSpace(text) != "" {
-						parts = append(parts, text)
-					}
-				case "thinking":
-					if text, ok := itemMap["text"].(string); ok && strings.TrimSpace(text) != "" && len(text) > 100 {
-						if len(text) > 1000 {
-							text = text[:1000]
-						}
-						parts = append(parts, "[THINKING] "+text)
-					}
-				}
-			}
-			if len(parts) > 0 {
-				lines = append(lines, role+": "+strings.Join(parts, "\n"))
-			}
-		}
-	}
-	return lines, lineCount, scanner.Err()
 }
 
 // externalSyncLogin runs ~/.playwright-profiles/sync-login.sh --hook.

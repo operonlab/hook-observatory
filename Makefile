@@ -21,8 +21,13 @@ bench:
 	go test -bench=. -benchmem ./...
 
 install: build
-	cp $(BIN) $(HOME)/.claude/hooks/hook-observatory
-	@echo "Installed to $(HOME)/.claude/hooks/hook-observatory"
+	@TARGET=$(HOME)/.claude/hooks/hook-observatory; \
+	 STAGING=$$TARGET.new; \
+	 cp $(BIN) $$STAGING && \
+	 codesign --force --sign - $$STAGING 2>/dev/null && \
+	 echo '{}' | $$STAGING __SmokeNoop__ >/dev/null 2>&1 \
+	   && { mv $$STAGING $$TARGET && echo "Installed to $$TARGET (atomic swap, smoke OK)"; } \
+	   || { echo "SMOKE FAILED — staged binary kept at $$STAGING for debug; live $$TARGET untouched"; exit 1; }
 
 clean:
 	rm -rf bin

@@ -13,7 +13,7 @@ import (
 func init() {
 	core.Register("Stop", core.Entry{
 		Handler:    sessionCostHandle,
-		ModuleName: "session_cost",
+		ModuleName: "telemetry",
 	})
 }
 

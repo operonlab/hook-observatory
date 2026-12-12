@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/joneshong/hook-observatory/internal/core"
+	"github.com/joneshong/hook-observatory/internal/textutil"
 )
 
 const (
@@ -34,9 +35,12 @@ func init() {
 		Matcher:    "",
 		Handler:    instinctDistillerHandle,
 		Critical:   false,
-		ModuleName: "instinct_distiller",
+		ModuleName: "distill",
 	}
-	core.Register("SessionEnd", entry)
+	// Not registered: SessionEnd was unreachable for four months with no consumer noticing.
+	// It spawns a Python worker per session end, so leave it off until the owner
+	// re-validates it. Uncomment to re-enable.
+	// core.Register("SessionEnd", entry)
 	core.Register("SessionStart", entry)
 }
 
@@ -45,7 +49,7 @@ func instinctDistillerHandle(eventType, _ string, _ map[string]any, rawInput str
 	case "SessionEnd":
 		return idHandleSessionEnd(rawInput)
 	case "SessionStart":
-		return idHandleSessionStart()
+		return idHandleSessionStart(rawInput)
 	default:
 		return core.Allow()
 	}
@@ -185,7 +189,7 @@ func idExtractFrictionSignals(path string) []idFrictionSignal {
 				skillName := idGuessSkill(entry, content)
 				summary := content
 				if len(summary) > 200 {
-					summary = summary[:200]
+					summary = textutil.ClipBytes(summary, 200)
 				}
 				summary = strings.TrimSpace(summary)
 				idx := 0
@@ -257,7 +261,7 @@ func idSummaryHash(skillName, sigType, summary string) string {
 	if len(key) > 0 {
 		// Mirror Python: summary truncated to 80 in hash key
 		if len(summary) > 80 {
-			key = fmt.Sprintf("%s:%s:%s", skillName, sigType, summary[:80])
+			key = fmt.Sprintf("%s:%s:%s", skillName, sigType, textutil.ClipBytes(summary, 80))
 		}
 	}
 	sum := sha256.Sum256([]byte(key))
@@ -355,7 +359,7 @@ func idDedupAndAppend(signals []idFrictionSignal, sessionID string) {
 // SessionStart: notify pending instincts
 // ---------------------------------------------------------------------------
 
-func idHandleSessionStart() core.HookResult {
+func idHandleSessionStart(rawInput string) core.HookResult {
 	pending := idLoadPending()
 	if len(pending) == 0 {
 		return core.Allow()
@@ -381,23 +385,27 @@ func idHandleSessionStart() core.HookResult {
 	}
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].count > sorted[j].count })
 
-	parts := []string{
-		"## Instinct 候選待審 (" + itoa(len(pending)) + " 條, " + itoa(len(skillGroups)) + " skills)",
-	}
-
 	preview := idMaxPreview
 	if len(sorted) < preview {
 		preview = len(sorted)
 	}
+	parts := make([]string, 0, preview+1)
 	for _, sc := range sorted[:preview] {
-		parts = append(parts, "- **"+sc.name+"**: "+itoa(sc.count)+" friction signal(s)")
+		parts = append(parts, sc.name+" "+itoa(sc.count))
 	}
 	if len(skillGroups) > idMaxPreview {
-		parts = append(parts, "  ... 還有 "+itoa(len(skillGroups)-idMaxPreview)+" skills")
+		parts = append(parts, "+"+itoa(len(skillGroups)-idMaxPreview)+" skills")
 	}
-	parts = append(parts, "使用 `/review-instincts` 審閱")
 
-	return core.Message(strings.Join(parts, "\n"))
+	return core.Notice{
+		Tag:    "instinct-distiller",
+		Level:  core.LevelInfo,
+		Scope:  "Instinct 候選",
+		Head:   itoa(len(pending)) + " 條待審，橫跨 " + itoa(len(skillGroups)) + " 個 skill",
+		Detail: strings.Join(parts, ", "),
+		Action: "/review-instincts",
+		Delta:  core.NoticeDelta("instinct-distiller", "", noticeSessionID(rawInput), len(pending)),
+	}.Result()
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +413,12 @@ func idHandleSessionStart() core.HookResult {
 // ---------------------------------------------------------------------------
 
 func idStagingDir() string {
-	dataDir := core.Cfg().GetPath("data_dir")
+	// HOOK_OBS_DATA_DIR lets tests redirect away from the live staging dir:
+	// core.Cfg() expands data_dir once at load, so t.Setenv("HOME") is too late.
+	dataDir := os.Getenv("HOOK_OBS_DATA_DIR")
+	if dataDir == "" {
+		dataDir = core.Cfg().GetPath("data_dir")
+	}
 	if dataDir == "" {
 		home, _ := os.UserHomeDir()
 		dataDir = filepath.Join(home, ".claude", "data")

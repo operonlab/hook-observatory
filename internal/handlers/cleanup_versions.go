@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/joneshong/hook-observatory/internal/core"
 )
@@ -18,7 +17,7 @@ func init() {
 		Matcher:    "",
 		Handler:    cleanupVersionsHandle,
 		Critical:   false,
-		ModuleName: "cleanup_versions",
+		ModuleName: "maintenance",
 	})
 }
 
@@ -31,8 +30,11 @@ func cleanupVersionsHandle(_, _ string, _ map[string]any, _ string) core.HookRes
 	versionsDir := filepath.Join(home, ".local", "share", "claude", "versions")
 	claudeBin := filepath.Join(home, ".local", "bin", "claude")
 
+	// Nothing to clean is not news. A handler that reports its own no-ops
+	// every session trains the operator to skim past the session banner, and
+	// the handlers with something real to say are in that same banner.
 	if _, err := os.Stat(versionsDir); err != nil {
-		return core.Message("no versions directory found")
+		return core.Allow()
 	}
 
 	current, _ := filepath.EvalSymlinks(claudeBin)
@@ -43,7 +45,7 @@ func cleanupVersionsHandle(_, _ string, _ map[string]any, _ string) core.HookRes
 	}
 
 	removed := 0
-	var freedParts []string
+	var freedBytes int64
 
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -62,14 +64,20 @@ func cleanupVersionsHandle(_, _ string, _ map[string]any, _ string) core.HookRes
 			continue
 		}
 		removed++
-		freedParts = append(freedParts, cleanupVersionsHumanSize(size))
+		// Summed, not listed: the old message concatenated each file's size
+		// into "12M 8M 5M", which reads as a total and is not one.
+		freedBytes += size
 	}
 
-	if removed > 0 {
-		freed := strings.Join(freedParts, " ")
-		return core.Message(fmt.Sprintf("cleaned %d old versions (freed %s)", removed, freed))
+	if removed == 0 {
+		return core.Allow()
 	}
-	return core.Message("no old versions to clean")
+	return core.Notice{
+		Tag:    "cleanup-versions",
+		Level:  core.LevelInfo,
+		Head:   fmt.Sprintf("清掉 %d 個舊版本", removed),
+		Detail: "釋出 " + cleanupVersionsHumanSize(freedBytes),
+	}.Result()
 }
 
 func cleanupVersionsHumanSize(nbytes int64) string {

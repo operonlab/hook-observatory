@@ -107,8 +107,11 @@ func TestUtilityWatchdogSessionStart_CreateProposals(t *testing.T) {
 	if res.Message == "" {
 		t.Fatalf("expected message for create proposals, got empty message")
 	}
-	if !strings.Contains(res.Message, "CreateOnMiss") {
-		t.Errorf("expected CreateOnMiss in message, got %q", res.Message)
+	if !strings.Contains(res.Message, "沒用到任何 skill") {
+		t.Errorf("expected the create-on-miss finding in message, got %q", res.Message)
+	}
+	if !strings.Contains(res.Message, "/create-skill") {
+		t.Errorf("expected the action the operator should take, got %q", res.Message)
 	}
 }
 

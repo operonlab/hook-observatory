@@ -30,7 +30,7 @@ func init() {
 		Matcher:    "Edit|Write",
 		Handler:    scheduleSyncHandle,
 		Critical:   false,
-		ModuleName: "schedule_sync",
+		ModuleName: "maintenance",
 	})
 }
 

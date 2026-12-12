@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # hook-observatory installer
 #
-# Registers the Go binary as Claude Code's hook executor by writing 10 event
-# entries into ~/.claude/settings.json.
+# Registers the Go binary as Claude Code's hook executor by writing one entry
+# per hook event (see EVENTS below) into ~/.claude/settings.json.
+#
+# The settings.json merge is idempotent and non-destructive: it only ever
+# touches hook-observatory's OWN entries (matched by HOOK_MARKER, current +
+# legacy paths) and leaves the user's hand-added hooks alone. Re-running with no
+# changes is a byte-identical no-op (mtime untouched).
 #
 # Usage:
 #   ./install.sh                       Build (if needed), deploy binary to
-#                                      ~/.claude/hooks/, write settings.json
-#   ./install.sh --uninstall           Remove the 10 hook entries from
-#                                      settings.json (binary file is left in
-#                                      place — `rm` it manually if you want)
+#                                      ~/.claude/hooks/, merge settings.json
+#   ./install.sh --uninstall           Remove hook-observatory's entries from
+#                                      settings.json (user hooks preserved; the
+#                                      binary file is left in place — `rm` it
+#                                      manually if you want)
 #   ./install.sh --dry-run             Print what would change, touch nothing
 #   ./install.sh --binary <path>       Use an existing binary instead of
 #                                      building (for Homebrew formulae /
@@ -39,7 +45,7 @@ CONFIG_USER="${OBSERVATORY_ROOT}/config.yaml"
 # ---------------------------------------------------------------------------
 
 EVENTS=(
-  PreToolUse PostToolUse Stop Notification
+  PreToolUse PermissionRequest PostToolUse Stop Notification
   SessionStart SessionEnd SubagentStart SubagentStop
   UserPromptSubmit PreCompact
 )
@@ -47,6 +53,7 @@ EVENTS=(
 timeout_for() {
   case "$1" in
     PreToolUse)        echo 20  ;;
+    PermissionRequest) echo 20  ;;
     PostToolUse)       echo 35  ;;
     Stop)              echo 20  ;;
     Notification)      echo 20  ;;
@@ -59,6 +66,49 @@ timeout_for() {
     *) echo 20 ;;
   esac
 }
+
+# ---------------------------------------------------------------------------
+# hook-observatory ownership markers + settings.json transforms.
+#
+# HOOK_MARKER matches the command strings that belong to hook-observatory — the
+# current binary basename plus the legacy Python predecessor (dispatcher.py). It
+# is path-independent, so entries left behind by a MOVED binary are still
+# recognized and cleaned. Both merge and remove key on this marker so the
+# installer only ever touches ITS OWN entries and never a user's hand-added hooks.
+# ---------------------------------------------------------------------------
+
+HOOK_MARKER='hook-observatory|dispatcher\.py'
+
+# MERGE_JQ (args: $h = fresh hooks object, $marker): non-destructively fold our
+# fresh entries into existing settings. Per event, drop our stale groups (marker
+# match), KEEP the user's own groups verbatim, then append our fresh group.
+# Events we no longer manage keep their user groups (dropped only when empty).
+# Deterministic + idempotent: re-running yields byte-identical output.
+MERGE_JQ='
+  ((.hooks // {})) as $cur
+  | (($cur | keys_unsorted) + ($h | keys_unsorted)) as $allk
+  | (reduce $allk[] as $k ([]; if (index($k) == null) then . + [$k] else . end)) as $events
+  | .hooks = (
+      reduce $events[] as $e ({};
+        ($cur[$e] // [] | map(select((.hooks // []) | any((.command // "") | test($marker)) | not))) as $kept
+        | if ($h[$e] != null)
+          then . + { ($e): ($kept + $h[$e]) }
+          else (if ($kept | length) > 0 then . + { ($e): $kept } else . end)
+          end
+      )
+    )
+'
+
+# REMOVE_JQ (arg: $marker): strip only our entries, preserve every user group,
+# drop events that become empty. Idempotent.
+REMOVE_JQ='
+  .hooks = (
+    (.hooks // {}) | to_entries
+    | map(.value |= map(select((.hooks // []) | any((.command // "") | test($marker)) | not)))
+    | map(select((.value | length) > 0))
+    | from_entries
+  )
+'
 
 # ---------------------------------------------------------------------------
 # Args
@@ -152,6 +202,25 @@ build_hooks_json() {
   echo "$out"
 }
 
+# atomic_write_if_changed <new-json-string> <label>
+#   Writes new content only when it differs from the current file (byte-identical
+#   no-op otherwise: mtime is left untouched, avoiding churn + a write race with
+#   Claude Code rewriting the same file). temp-file + rename keeps the swap atomic.
+atomic_write_if_changed() {
+  local new="$1" label="$2" cur
+  cur=$(jq '.' "$SETTINGS_JSON")
+  if [[ "$new" == "$cur" ]]; then
+    log "  $SETTINGS_JSON already current ($label — byte-identical no-op, mtime untouched)"
+    return
+  fi
+  log "  $label"
+  if [[ "$dry_run" -eq 0 ]]; then
+    local tmp="${SETTINGS_JSON}.tmp.$$"
+    printf '%s\n' "$new" > "$tmp"
+    mv "$tmp" "$SETTINGS_JSON"
+  fi
+}
+
 write_settings() {
   local target="$1"
   local hooks_json
@@ -166,23 +235,24 @@ write_settings() {
     return
   fi
 
-  # Merge into existing settings.json (replace .hooks)
-  log "  updating $SETTINGS_JSON (.hooks replaced)"
-  if [[ "$dry_run" -eq 0 ]]; then
-    local tmp="${SETTINGS_JSON}.tmp.$$"
-    jq --argjson h "$hooks_json" '.hooks = $h' "$SETTINGS_JSON" > "$tmp"
-    mv "$tmp" "$SETTINGS_JSON"
+  # Idempotent, non-destructive merge: refresh OUR entries, preserve user hooks.
+  local new
+  if ! new=$(jq --argjson h "$hooks_json" --arg marker "$HOOK_MARKER" "$MERGE_JQ" "$SETTINGS_JSON"); then
+    err "jq failed to compute merged settings.json — leaving $SETTINGS_JSON untouched"
+    return 1
   fi
+  atomic_write_if_changed "$new" "merged hook-observatory entries (user hooks preserved)"
 }
 
 remove_settings_hooks() {
   [[ -f "$SETTINGS_JSON" ]] || { log "  no $SETTINGS_JSON, nothing to remove"; return; }
-  log "  removing .hooks from $SETTINGS_JSON"
-  if [[ "$dry_run" -eq 0 ]]; then
-    local tmp="${SETTINGS_JSON}.tmp.$$"
-    jq 'del(.hooks)' "$SETTINGS_JSON" > "$tmp"
-    mv "$tmp" "$SETTINGS_JSON"
+  # Remove only OUR entries (current + legacy markers); user hooks stay.
+  local new
+  if ! new=$(jq --arg marker "$HOOK_MARKER" "$REMOVE_JQ" "$SETTINGS_JSON"); then
+    err "jq failed to compute settings.json without hook-observatory entries — leaving $SETTINGS_JSON untouched"
+    return 1
   fi
+  atomic_write_if_changed "$new" "removed hook-observatory entries (user hooks preserved)"
 }
 
 # ---------------------------------------------------------------------------
@@ -218,7 +288,7 @@ maybe "cp '$binary' '$OBSERVATORY_TARGET'"
 maybe "chmod +x '$OBSERVATORY_TARGET'"
 log "  installed"
 
-# 3. Register 10 hook events in settings.json
+# 3. Register hook events in settings.json (idempotent, non-destructive merge)
 log ""
 log "[3/3] Registering hooks → $SETTINGS_JSON"
 write_settings "$OBSERVATORY_TARGET"

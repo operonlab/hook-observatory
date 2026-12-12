@@ -197,3 +197,32 @@ func (c *Config) GetBudgetMs() int {
 	}
 	return 5000
 }
+
+// TreeEnabled opts an event into the behavior-tree dispatcher. An explicitly
+// present environment variable replaces the YAML list, including with empty.
+func (c *Config) TreeEnabled(eventType string) bool {
+	if raw, present := os.LookupEnv("HOOK_OBS_TREE_EVENTS"); present {
+		for _, name := range strings.Split(raw, ",") {
+			if strings.TrimSpace(name) == eventType {
+				return true
+			}
+		}
+		return false
+	}
+	dispatcher, _ := c.data["dispatcher"].(map[string]any)
+	switch events := dispatcher["tree_events"].(type) {
+	case []any:
+		for _, item := range events {
+			if item == eventType {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range events {
+			if item == eventType {
+				return true
+			}
+		}
+	}
+	return false
+}

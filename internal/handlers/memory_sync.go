@@ -1,53 +1,52 @@
 package handlers
 
-// memory_sync.go — Go in-process port of handlers/memory_sync.py
+// memory_sync.go — PostToolUse+Edit/Write: detect writes to files the
+// memvault doc-sync mirror cares about and hand them off to the Python CLI
+// tool that does the actual sync.
 //
-// PostToolUse+Edit/Write: detect memory file writes and sync to memvault
-// via POST /api/memvault/blocks (fire-and-forget goroutine).
+// Native files (CLAUDE.md, rules/, references/, memory topic files) stay the
+// source of truth; memvault is a mirror kept in sync by:
 //
-// Parity notes:
-//   - Python version fork exec'd itself with `python3 memory_sync.py <path>`
-//     which imported MemvaultClient.extract() → POST /blocks.
-//   - Go version does the HTTP POST in-process in a goroutine.
-//   - YAML frontmatter parser mirrors the simple regex approach of the
-//     Python _parse_frontmatter (no full YAML library needed).
-
+//	~/.local/bin/python3 ~/workshop/schedules/runners/ws_memvault_doc_sync.py --file <abs path>
+//
+// exit 0 = synced, 1 = some sections failed, 2 = could not tell. That tool
+// owns sectioning, idempotency, block types, and frontmatter — this handler
+// only detects scope and spawns it. It does NOT POST to memvault itself.
+//
+// Detachment: the spawned process must survive this hook process exiting
+// (hook-observatory returns almost immediately after each event). An
+// in-process goroutine does not survive that — the parent's exit can kill it
+// mid-flight before a slow call completes (the same failure mode fixed for
+// session naming, see session_namer.go's in-proc worker for the pattern this
+// deliberately avoids). So the tool is spawned as a real child in its own
+// session (SysProcAttr.Setsid) with stdio detached from this process, and we
+// return Allow() without waiting on it.
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
-	"net/http"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
-	"time"
+	"syscall"
 
 	"github.com/joneshong/hook-observatory/internal/core"
-	portregistry "github.com/joneshong/hook-observatory/internal/portregistry"
 )
+
+// memorySyncDocSyncPyEnv overrides the python interpreter used to launch the
+// doc-sync tool. Production always uses pythonBin(); the live probe points
+// this at a stand-in script so it can observe detachment without needing the
+// real doc-sync tool or its dependencies installed.
+const memorySyncDocSyncPyEnv = "HOOKOBS_DOC_SYNC_PY"
 
 func init() {
 	core.Register("PostToolUse", core.Entry{
 		Matcher:    "Edit|Write",
 		Handler:    memorySyncHandle,
 		Critical:   false,
-		ModuleName: "memory_sync",
+		ModuleName: "distill",
 	})
 }
-
-// memorySyncCoreAPI is resolved from the cross-language port registry
-// (core = 10000) at package init.
-var memorySyncCoreAPI = portregistry.URL("core", "/api/memvault", 10000)
-
-var memorySyncTypeMap = map[string]string{
-	"user":      "general",
-	"feedback":  "attitude",
-	"project":   "knowledge",
-	"reference": "knowledge",
-}
-
-var memorySyncFrontmatterPattern = regexp.MustCompile(`(?s)^---\s*\n(.*?)\n---\s*\n(.*)`)
 
 func memorySyncHandle(_, toolName string, toolInput map[string]any, _ string) core.HookResult {
 	if toolName != "Edit" && toolName != "Write" {
@@ -57,7 +56,7 @@ func memorySyncHandle(_, toolName string, toolInput map[string]any, _ string) co
 	if filePath == "" {
 		return core.Allow()
 	}
-	if !memorySyncIsMemoryFile(filePath) {
+	if !memorySyncIsSyncedFile(filePath) {
 		return core.Allow()
 	}
 
@@ -66,11 +65,44 @@ func memorySyncHandle(_, toolName string, toolInput map[string]any, _ string) co
 		realPath = filePath
 	}
 
-	go memorySyncWorker(realPath)
-	fmt.Fprintf(os.Stderr, "[memory-sync] triggered sync: %s\n", filepath.Base(filePath))
+	memorySyncSpawn(memorySyncPythonBin(), memorySyncToolPath(), realPath)
+	fmt.Fprintf(os.Stderr, "[memory-sync] spawned detached sync: %s\n", filepath.Base(filePath))
 	return core.Allow()
 }
 
+// memorySyncIsSyncedFile reports whether path is in the doc-sync mirror
+// scope: the global CLAUDE.md, top-level rules/references files, or an
+// existing memory topic file. Symlinks are resolved before matching.
+func memorySyncIsSyncedFile(path string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	claudeDir := filepath.Join(home, ".claude")
+
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		real = path
+	}
+	if !strings.HasSuffix(real, ".md") {
+		return false
+	}
+
+	if real == filepath.Join(claudeDir, "CLAUDE.md") {
+		return true
+	}
+	if filepath.Dir(real) == filepath.Join(claudeDir, "rules") {
+		return true
+	}
+	if filepath.Dir(real) == filepath.Join(claudeDir, "references") {
+		return true
+	}
+
+	return memorySyncIsMemoryFile(path)
+}
+
+// memorySyncIsMemoryFile reports whether path is a per-session memory topic
+// file (~/.claude/projects/*/memory/*.md), excluding the MEMORY.md index.
 func memorySyncIsMemoryFile(path string) bool {
 	home, _ := os.UserHomeDir()
 	projectsDir := filepath.Join(home, ".claude", "projects")
@@ -89,86 +121,70 @@ func memorySyncIsMemoryFile(path string) bool {
 	return strings.HasSuffix(base, ".md") && base != "MEMORY.md"
 }
 
-// memorySyncWorker reads a memory file, parses its frontmatter, and POSTs
-// a memory block to the memvault Core API. Mirrors Python _worker().
-func memorySyncWorker(filePath string) {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return
+// memorySyncPythonBin returns the python3 interpreter to launch the doc-sync
+// tool with, honouring memorySyncDocSyncPyEnv for the live probe.
+func memorySyncPythonBin() string {
+	if v := os.Getenv(memorySyncDocSyncPyEnv); v != "" {
+		return v
 	}
-	raw := string(data)
-	if strings.TrimSpace(raw) == "" {
-		return
-	}
-
-	meta, body := memorySyncParseFrontmatter(raw)
-
-	memType := meta["type"]
-	if memType == "" {
-		memType = "general"
-	}
-	blockType := "general"
-	if v, ok := memorySyncTypeMap[memType]; ok {
-		blockType = v
-	}
-
-	basename := strings.TrimSuffix(filepath.Base(filePath), ".md")
-	tags := []string{"auto-memory", memType, basename}
-
-	name := meta["name"]
-	if name == "" {
-		name = basename
-	}
-	description := meta["description"]
-	extractContent := body
-	if description != "" {
-		extractContent = fmt.Sprintf("[%s] %s\n\n%s", name, description, body)
-	}
-
-	postBody := map[string]any{
-		"content":    extractContent,
-		"block_type": blockType,
-		"tags":       tags,
-	}
-	bodyBytes, err := json.Marshal(postBody)
-	if err != nil {
-		return
-	}
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Post(memorySyncCoreAPI+"/blocks", "application/json", bytes.NewReader(bodyBytes))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[memory-sync] sync failed for %s: %v\n", basename, err)
-		return
-	}
-	defer resp.Body.Close()
-	fmt.Fprintf(os.Stderr, "[memory-sync] synced %s → memvault (status=%d)\n", basename, resp.StatusCode)
+	return pythonBin()
 }
 
-// memorySyncParseFrontmatter parses simple YAML-ish frontmatter (key: value
-// pairs between `---` markers). Mirrors the Python _parse_frontmatter behaviour.
-func memorySyncParseFrontmatter(content string) (map[string]string, string) {
-	m := memorySyncFrontmatterPattern.FindStringSubmatch(content)
-	if m == nil {
-		return map[string]string{}, strings.TrimSpace(content)
-	}
-	meta := map[string]string{}
-	for _, line := range strings.Split(m[1], "\n") {
-		idx := strings.Index(line, ":")
-		if idx <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		val = strings.Trim(val, `"'`)
-		meta[key] = val
-	}
-	return meta, strings.TrimSpace(m[2])
+// memorySyncToolPath returns the doc-sync CLI entry point.
+func memorySyncToolPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "workshop", "schedules", "runners", "ws_memvault_doc_sync.py")
 }
 
-// memorySyncParseRawInput is a helper used by tests.
-func memorySyncParseRawInput(raw string) map[string]any {
-	var out map[string]any
-	_ = json.Unmarshal([]byte(raw), &out)
-	return out
+// memorySyncSpawn launches the doc-sync tool detached from this hook process
+// and returns without waiting. Replaced in tests to assert on the arguments
+// without spawning a real process.
+var memorySyncSpawn = func(pythonPath, toolPath, filePath string) {
+	logFile, logErr := memorySyncOpenLog()
+	var logWriter io.Writer
+	if logErr == nil {
+		logWriter = logFile
+	}
+
+	cmd := memorySyncBuildCmd(pythonPath, toolPath, filePath, logWriter)
+	startErr := cmd.Start()
+	if logFile != nil {
+		logFile.Close()
+	}
+	if startErr != nil {
+		fmt.Fprintf(os.Stderr, "[memory-sync] spawn failed: %v\n", startErr)
+		return
+	}
+	_ = cmd.Process.Release()
+}
+
+// memorySyncBuildCmd assembles the detached doc-sync subprocess command:
+// `<pythonPath> <toolPath> --file <filePath>`, running in its own session
+// (Setsid) so it survives this process exiting. logWriter receives
+// stdout/stderr; nil discards them (exec.Cmd's zero value connects to
+// /dev/null). Kept separate from memorySyncSpawn so tests can inspect the
+// built command without touching the filesystem or spawning anything.
+func memorySyncBuildCmd(pythonPath, toolPath, filePath string, logWriter io.Writer) *exec.Cmd {
+	cmd := exec.Command(pythonPath, toolPath, "--file", filePath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdin = nil
+	if logWriter != nil {
+		cmd.Stdout = logWriter
+		cmd.Stderr = logWriter
+	}
+	return cmd
+}
+
+// memorySyncOpenLog opens (creating if needed) the memory-sync log file
+// under ~/.claude/logs/.
+func memorySyncOpenLog() (*os.File, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	logDir := filepath.Join(home, ".claude", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(filepath.Join(logDir, "memory-sync.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 }

@@ -23,7 +23,7 @@ func init() {
 		Matcher:    "",
 		Handler:    taskSummaryUserPrompt,
 		Critical:   true,
-		ModuleName: "task_summary",
+		ModuleName: "telemetry",
 	})
 }
 
