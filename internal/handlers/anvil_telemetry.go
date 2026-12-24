@@ -62,15 +62,7 @@ var (
 
 func init() {
 	// Load tool_registry.json from the hook-observatory assets dir.
-	// HOOK_OBSERVATORY_ROOT (preferred) / HOOK_DISPATCHER_ROOT (backward-compat) override default.
-	root := os.Getenv("HOOK_OBSERVATORY_ROOT")
-	if root == "" {
-		root = os.Getenv("HOOK_DISPATCHER_ROOT")
-	}
-	if root == "" {
-		home, _ := os.UserHomeDir()
-		root = filepath.Join(home, "workshop", "stations", "hook-observatory")
-	}
+	root := core.ObservatoryRoot()
 	anvilLoadRegistry(root)
 }
 

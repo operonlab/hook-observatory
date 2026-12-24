@@ -148,7 +148,7 @@ func TestObservabilityWritesSpoolLine(t *testing.T) {
 	if err := os.MkdirAll(observatoryRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfgBody := "spool_dir: " + spoolDir + "\nhandlers:\n  core:\n    observability: true\n"
+	cfgBody := "spool_dir: " + spoolDir + "\nhandlers:\n  integrations:\n    telemetry: true\n"
 	if err := os.WriteFile(filepath.Join(observatoryRoot, "config.yaml"), []byte(cfgBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestSessionCostWritesJSONL(t *testing.T) {
 		t.Fatal(err)
 	}
 	dataDir := filepath.Join(tmp, "claude-data")
-	cfgBody := "handlers:\n  integrations:\n    session_cost: true\npaths:\n  data_dir: " + dataDir + "\n"
+	cfgBody := "handlers:\n  integrations:\n    telemetry: true\npaths:\n  data_dir: " + dataDir + "\n"
 	if err := os.WriteFile(filepath.Join(observatoryRoot, "config.yaml"), []byte(cfgBody), 0o644); err != nil {
 		t.Fatal(err)
 	}

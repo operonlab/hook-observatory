@@ -11,8 +11,6 @@
 
 <p align="center"><img src="docs/readme/how-it-works.svg" width="900" alt="九種程式開發 AI CLI 將 hook 事件傳給同一支 hook-observatory 執行檔。它解析各 CLI 的資料，依序或以行為樹執行共用處理器，再以該 CLI 的格式回傳結果。"></p>
 
-> **狀態。** 目前沒有打包好的發行版，請[從原始碼建置](#安裝)，一個指令就能完成。
-
 ## 處理的工作
 
 | | 範例 | 事件 |
@@ -56,7 +54,20 @@
 
 ## 安裝
 
-需要 macOS 或 Linux、Go 1.25+、`jq`、bash 4+。
+### Homebrew
+
+支援 macOS 和 Linux。
+
+```sh
+brew install operonlab/tap/hook-observatory
+hook-observatory-setup   # copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
+```
+
+`brew upgrade` 之後要再執行一次 `hook-observatory-setup`。`hook-observatory-setup --uninstall` 會移除它新增的設定。
+
+### 從原始碼建置
+
+需要 Go 1.25+ 和 `jq`。
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
@@ -101,11 +112,11 @@ cd hook-observatory
 
 ## 設定
 
-執行檔會從根目錄依序讀取 `config.example.yaml`（預設值）和 `config.yaml`（你的覆寫設定）。
+預設值（`config.example.yaml`）已內建在執行檔裡。你的覆寫設定寫在根目錄的 `config.yaml`，根目錄預設是 `~/.hook-observatory/`；安裝程式會先放一份在那裡。
 
 | 變數 | 用途 |
 |---|---|
-| `HOOK_OBSERVATORY_ROOT` | 根目錄。預設為上游 monorepo 中的 `~/workshop/stations/hook-observatory`；如果安裝在其他位置，請自行設定 |
+| `HOOK_OBSERVATORY_ROOT` | 根目錄。預設為 `~/.hook-observatory`；如果 `~/workshop/stations/hook-observatory`（上游 monorepo）存在，就用它 |
 | `HOOK_DISPATCHER_ROOT` | 同一設定的舊名稱，仍可使用 |
 | `HOOK_OBS_TREE_EVENTS` | 以逗號分隔、要使用樹狀執行的事件；覆寫 `dispatcher.tree_events` |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | 將每筆資料與回覆記錄到 `<dir>/<event>.jsonl` |

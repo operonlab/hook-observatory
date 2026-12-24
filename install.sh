@@ -35,7 +35,16 @@ HOOKS_DIR="${CLAUDE_DIR}/hooks"
 SETTINGS_JSON="${CLAUDE_DIR}/settings.json"
 OBSERVATORY_TARGET="${HOOKS_DIR}/hook-observatory"
 CONFIG_EXAMPLE="${OBSERVATORY_ROOT}/config.example.yaml"
-CONFIG_USER="${OBSERVATORY_ROOT}/config.yaml"
+# Where the binary reads config.yaml from; same order as ObservatoryRoot in internal/core/config.go.
+config_root() {
+  local monorepo="${HOME}/workshop/stations/hook-observatory"
+  if [[ -n "${HOOK_OBSERVATORY_ROOT:-}" ]]; then echo "${HOOK_OBSERVATORY_ROOT/#\~/$HOME}"
+  elif [[ -n "${HOOK_DISPATCHER_ROOT:-}" ]]; then echo "${HOOK_DISPATCHER_ROOT/#\~/$HOME}"
+  elif [[ -d "$monorepo" ]]; then echo "$monorepo"
+  else echo "${HOME}/.hook-observatory"
+  fi
+}
+CONFIG_USER="$(config_root)/config.yaml"
 
 # ---------------------------------------------------------------------------
 # Hook events and their default timeouts (seconds). Using parallel arrays +
@@ -298,6 +307,7 @@ if [[ ! -f "$CONFIG_USER" ]]; then
   log ""
   log "[bonus] Seeding $CONFIG_USER from config.example.yaml"
   if [[ -f "$CONFIG_EXAMPLE" ]]; then
+    maybe "mkdir -p '$(dirname "$CONFIG_USER")'"
     maybe "cp '$CONFIG_EXAMPLE' '$CONFIG_USER'"
     log "  created (edit to customize)"
   else

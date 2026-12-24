@@ -46,6 +46,12 @@ func TestMain(m *testing.M) {
 		os.Setenv("HOOK_NOTICE_ONCE", once)
 		defer os.RemoveAll(once)
 	}
+	// Dispatch tests need the telemetry handlers on, which they are not by default.
+	if root, err := os.MkdirTemp("", "hookobsroot"); err == nil && os.Getenv("HOOK_OBSERVATORY_ROOT") == "" {
+		defer os.RemoveAll(root)
+		_ = os.WriteFile(filepath.Join(root, "config.yaml"), []byte("handlers:\n  integrations:\n    telemetry: true\n"), 0o600)
+		os.Setenv("HOOK_OBSERVATORY_ROOT", root)
+	}
 	if home, err := os.MkdirTemp("", "namerhome"); err == nil {
 		os.Setenv("HOOKOBS_SESSION_NAMER_HOME", home)
 		defer os.RemoveAll(home)

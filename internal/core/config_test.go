@@ -1,6 +1,7 @@
 package core
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -63,5 +64,51 @@ func TestIsHandlerEnabledExplicit(t *testing.T) {
 	}
 	if c.IsHandlerEnabled("rtk_rewrite") {
 		t.Error("rtk_rewrite should be disabled")
+	}
+}
+
+func TestConfigRootAndShippedDefaults(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("HOOK_OBSERVATORY_ROOT", "")
+	t.Setenv("HOOK_DISPATCHER_ROOT", "")
+
+	// An install with no source tree: the owner-only integrations must stay off.
+	if got, want := ObservatoryRoot(), filepath.Join(home, ".hook-observatory"); got != want {
+		t.Errorf("root = %s, want %s", got, want)
+	}
+	c := loadConfig()
+	for _, off := range []string{"external", "telemetry", "notify", "relay", "sentinel_notify", "pm_autopilot"} {
+		if c.IsHandlerEnabled(off) {
+			t.Errorf("%s is on without any config file", off)
+		}
+	}
+	if !c.IsHandlerEnabled("safety") {
+		t.Error("safety is off without any config file")
+	}
+
+	// config.yaml there is read on top of the defaults in the binary.
+	if err := os.MkdirAll(ObservatoryRoot(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ObservatoryRoot(), "config.yaml"), []byte("handlers:\n  integrations:\n    notify: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c = loadConfig()
+	if !c.IsHandlerEnabled("notify") || c.IsHandlerEnabled("external") {
+		t.Error("config.yaml should turn on notify and nothing else")
+	}
+
+	// The monorepo checkout keeps winning where it exists, and the variable wins over both.
+	mono := filepath.Join(home, "workshop", "stations", "hook-observatory")
+	if err := os.MkdirAll(mono, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if ObservatoryRoot() != mono {
+		t.Errorf("root = %s, want the monorepo", ObservatoryRoot())
+	}
+	t.Setenv("HOOK_OBSERVATORY_ROOT", "~/elsewhere")
+	if got := ObservatoryRoot(); got != filepath.Join(home, "elsewhere") {
+		t.Errorf("root = %s, want the variable", got)
 	}
 }

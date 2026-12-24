@@ -1,6 +1,7 @@
 package core
 
 import (
+	hookobservatory "github.com/joneshong/hook-observatory"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,8 @@ import (
 
 // Config mirrors handlers/hook_config.py cfg.
 //
-// Load order: config.example.yaml (defaults) → config.yaml (user overrides).
+// Load order: config.example.yaml (defaults; the copy in the binary when there is
+// none on disk) → config.yaml (user overrides).
 // Paths are expanded (~ → $HOME). observatory_root: "auto" is resolved to the
 // actual observatory directory.
 type Config struct {
@@ -33,11 +35,14 @@ func Cfg() *Config {
 	return cfgInstance
 }
 
-// observatoryRoot resolves the hook-observatory source directory. Priority:
+// ObservatoryRoot resolves the directory config.yaml is read from. Priority:
 //
 //	HOOK_OBSERVATORY_ROOT env → HOOK_DISPATCHER_ROOT env (backward-compat for
-//	the brief 2026-05-13 → 2026-05-21 rename) → ~/workshop/stations/hook-observatory.
-func observatoryRoot() string {
+//	the brief 2026-05-13 → 2026-05-21 rename) → ~/workshop/stations/hook-observatory
+//	where that directory exists → ~/.hook-observatory.
+//
+// install.sh picks the same directory (config_root).
+func ObservatoryRoot() string {
 	if v := os.Getenv("HOOK_OBSERVATORY_ROOT"); v != "" {
 		return expandUser(v)
 	}
@@ -45,14 +50,20 @@ func observatoryRoot() string {
 		return expandUser(v)
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "workshop", "stations", "hook-observatory")
+	monorepo := filepath.Join(home, "workshop", "stations", "hook-observatory")
+	if st, err := os.Stat(monorepo); err == nil && st.IsDir() {
+		return monorepo
+	}
+	return filepath.Join(home, ".hook-observatory")
 }
 
 func loadConfig() *Config {
-	root := observatoryRoot()
+	root := ObservatoryRoot()
 	c := &Config{data: map[string]any{}, root: root}
 
 	if defaults := readYAML(filepath.Join(root, "config.example.yaml")); defaults != nil {
+		c.data = defaults
+	} else if defaults := parseYAML(hookobservatory.DefaultConfig); defaults != nil {
 		c.data = defaults
 	}
 	if overrides := readYAML(filepath.Join(root, "config.yaml")); overrides != nil {
@@ -78,6 +89,10 @@ func readYAML(path string) map[string]any {
 	if err != nil {
 		return nil
 	}
+	return parseYAML(data)
+}
+
+func parseYAML(data []byte) map[string]any {
 	var out map[string]any
 	if err := yaml.Unmarshal(data, &out); err != nil {
 		return nil

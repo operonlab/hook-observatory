@@ -14,8 +14,6 @@ guards every agent you run.
 
 <p align="center"><img src="docs/readme/how-it-works.svg" width="900" alt="Nine coding-agent CLIs send hook events to one hook-observatory binary. It parses each CLI's payload, runs shared handlers in sequence or as a behavior tree, and returns the verdict in that CLI's own format."></p>
 
-> **Status.** There is no packaged release right now: [build from source](#install). It takes one command.
-
 ## What it handles
 
 | | Examples | Events |
@@ -70,7 +68,20 @@ through the real CLI. ⚠️ **partial**: payloads parse, but the CLI's shell ca
 
 ## Install
 
-Requires macOS or Linux, Go 1.25+, `jq` and bash 4+.
+### Homebrew
+
+macOS or Linux.
+
+```sh
+brew install operonlab/tap/hook-observatory
+hook-observatory-setup   # copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
+```
+
+Run `hook-observatory-setup` again after `brew upgrade`. `hook-observatory-setup --uninstall` removes the entries.
+
+### From source
+
+Requires Go 1.25+ and `jq`.
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
@@ -126,12 +137,12 @@ sequential unless it sets `"parallel": true`.
 
 ## Configuration
 
-The binary reads `config.example.yaml` (defaults), then `config.yaml` (your overrides), from its root
-directory.
+The defaults (`config.example.yaml`) are built in. Your overrides go in `config.yaml` in the root directory,
+`~/.hook-observatory/` unless you change it; the installer puts a first copy there.
 
 | Variable | Does |
 |---|---|
-| `HOOK_OBSERVATORY_ROOT` | Root directory. Defaults to `~/workshop/stations/hook-observatory`, the path in the upstream monorepo; set it if you installed anywhere else |
+| `HOOK_OBSERVATORY_ROOT` | Root directory. Defaults to `~/.hook-observatory`, or to `~/workshop/stations/hook-observatory` (the upstream monorepo) where that exists |
 | `HOOK_DISPATCHER_ROOT` | Older name for the same setting, still honored |
 | `HOOK_OBS_TREE_EVENTS` | Comma-separated events to run as a tree; overrides `dispatcher.tree_events` |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | Record every payload and response to `<dir>/<event>.jsonl` |

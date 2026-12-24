@@ -32,6 +32,9 @@ import (
 // gitSHA is injected at build time via -ldflags.
 var gitSHA = "dev"
 
+// version is injected at release time via -ldflags.
+var version = "dev"
+
 // detachedEnv marks the re-exec'd detached child (agy fire-and-forget path) so
 // it runs the dispatch instead of detaching again.
 const detachedEnv = "HOOKOBS_DETACHED"
@@ -42,6 +45,9 @@ func main() {
 	// Sub-modes: self-exec for detached background workers.
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "--version":
+			fmt.Printf("hook-observatory %s (%s)\n", version, gitSHA)
+			return
 		case "--handoff-card":
 			if len(os.Args) != 4 {
 				fmt.Fprintln(os.Stderr, "usage: --handoff-card <session_id> <transcript_path>")

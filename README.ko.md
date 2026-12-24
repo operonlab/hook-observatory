@@ -11,8 +11,6 @@ Claude Code, Codex, Antigravity, Grok, Copilot 등의 모든 hook을 같은 바�
 
 <p align="center"><img src="docs/readme/how-it-works.svg" width="900" alt="9가지 코딩 에이전트 CLI가 hook 이벤트를 하나의 hook-observatory 바이너리로 보냅니다. 바이너리는 CLI별 데이터를 분석하고 공통 핸들러를 순서대로 또는 동작 트리로 실행한 뒤, 해당 CLI의 형식으로 결과를 반환합니다."></p>
 
-> **상태.** 현재 패키지로 제공되는 릴리스가 없습니다. [소스에서 빌드](#설치)하세요. 명령 하나로 끝납니다.
-
 ## 처리하는 작업
 
 | | 예시 | 이벤트 |
@@ -56,7 +54,20 @@ Claude Code, Codex, Antigravity, Grok, Copilot 등의 모든 hook을 같은 바�
 
 ## 설치
 
-macOS 또는 Linux, Go 1.25+, `jq`, bash 4+가 필요합니다.
+### Homebrew
+
+macOS와 Linux를 지원합니다.
+
+```sh
+brew install operonlab/tap/hook-observatory
+hook-observatory-setup   # copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
+```
+
+`brew upgrade` 후에는 `hook-observatory-setup`을 다시 실행하세요. `hook-observatory-setup --uninstall`은 추가한 항목을 제거합니다.
+
+### 소스에서 빌드
+
+Go 1.25+와 `jq`가 필요합니다.
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
@@ -101,11 +112,11 @@ macOS에서는 `git pull` 후 `make install`로 바이너리를 다시 빌드해
 
 ## 설정
 
-바이너리는 루트 디렉터리에서 `config.example.yaml`(기본값)을 읽은 다음 `config.yaml`(사용자 설정)을 읽습니다.
+기본값(`config.example.yaml`)은 바이너리에 들어 있습니다. 사용자 설정은 루트 디렉터리의 `config.yaml`에 씁니다. 루트의 기본값은 `~/.hook-observatory/`이며, 설치 프로그램이 첫 사본을 그곳에 둡니다.
 
 | 변수 | 용도 |
 |---|---|
-| `HOOK_OBSERVATORY_ROOT` | 루트 디렉터리. 기본값은 상위 monorepo의 경로인 `~/workshop/stations/hook-observatory`입니다. 다른 곳에 설치했다면 설정하세요 |
+| `HOOK_OBSERVATORY_ROOT` | 루트 디렉터리. 기본값은 `~/.hook-observatory`이며, `~/workshop/stations/hook-observatory`(상위 monorepo)가 있으면 그곳을 사용합니다 |
 | `HOOK_DISPATCHER_ROOT` | 같은 설정의 이전 이름이며 여전히 사용할 수 있음 |
 | `HOOK_OBS_TREE_EVENTS` | 트리로 실행할 이벤트를 쉼표로 구분해 지정. `dispatcher.tree_events`를 덮어씀 |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | 모든 데이터와 응답을 `<dir>/<event>.jsonl`에 기록 |

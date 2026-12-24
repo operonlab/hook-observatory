@@ -11,8 +11,6 @@ Claude Code、Codex、Antigravity、Grok、Copilot などの hook を、すべ�
 
 <p align="center"><img src="docs/readme/how-it-works.svg" width="900" alt="9 種類のコーディングエージェント CLI が hook イベントを 1 つの hook-observatory バイナリに送る。バイナリは CLI ごとのデータを解析し、共有ハンドラーを順番に、または動作ツリーで実行して、その CLI の形式で結果を返す。"></p>
 
-> **現状。** 現在、パッケージ済みのリリースはありません。[ソースからビルド](#インストール)してください。コマンド 1 つで完了します。
-
 ## 処理できること
 
 | | 例 | イベント |
@@ -56,7 +54,20 @@ Claude Code、Codex、Antigravity、Grok、Copilot などの hook を、すべ�
 
 ## インストール
 
-macOS または Linux、Go 1.25+、`jq`、bash 4+ が必要です。
+### Homebrew
+
+macOS と Linux に対応しています。
+
+```sh
+brew install operonlab/tap/hook-observatory
+hook-observatory-setup   # copy to ~/.claude/hooks/, register the hooks in ~/.claude/settings.json
+```
+
+`brew upgrade` のあとは `hook-observatory-setup` をもう一度実行してください。`hook-observatory-setup --uninstall` は追加した設定を削除します。
+
+### ソースからビルド
+
+Go 1.25+ と `jq` が必要です。
 
 ```sh
 git clone https://github.com/operonlab/hook-observatory.git
@@ -101,11 +112,11 @@ macOS では、`git pull` のあとに `make install` でバイナリを再ビ�
 
 ## 設定
 
-バイナリはルートディレクトリから、まず `config.example.yaml`（既定値）、次に `config.yaml`（上書き設定）を読み込みます。
+既定値（`config.example.yaml`）はバイナリに組み込まれています。上書き設定はルートディレクトリの `config.yaml` に書きます。ルートの既定は `~/.hook-observatory/` で、インストーラーが最初の 1 部をそこに置きます。
 
 | 変数 | 役割 |
 |---|---|
-| `HOOK_OBSERVATORY_ROOT` | ルートディレクトリ。既定値は上流の monorepo にある `~/workshop/stations/hook-observatory`。別の場所にインストールした場合は設定してください |
+| `HOOK_OBSERVATORY_ROOT` | ルートディレクトリ。既定値は `~/.hook-observatory`。`~/workshop/stations/hook-observatory`（上流の monorepo）があればそちらを使います |
 | `HOOK_DISPATCHER_ROOT` | 同じ設定の古い名前。現在も使えます |
 | `HOOK_OBS_TREE_EVENTS` | ツリー実行するイベントをカンマ区切りで指定。`dispatcher.tree_events` を上書きします |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | すべてのデータと応答を `<dir>/<event>.jsonl` に記録 |
