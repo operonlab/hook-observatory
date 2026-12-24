@@ -5,8 +5,8 @@
 ### Before you upgrade from 0.2.1
 
 - The MCP server is gone: `hook-observatory serve` and its three tools (`hook_obs_stats`, `hook_obs_events`,
-  `hook_obs_tools`) no longer exist. Remove the entry from your MCP config. Events are still written to the spool as
-  JSON lines.
+  `hook_obs_tools`) no longer exist. Remove the entry from your MCP config. Events are written as JSON
+  lines to `~/.hook-observatory/spool/` when `handlers.integrations.telemetry` is on; it is off by default.
 - After `brew upgrade`, run `hook-observatory-setup`. It replaces the binary in `~/.claude/hooks/` and keeps your own
   hooks. `hook-observatory --install` is gone.
 - These handlers were removed: `annotate_insight_hook`, `claudemd_suggest`, `claudemd_writer`, `issue_sync`,
