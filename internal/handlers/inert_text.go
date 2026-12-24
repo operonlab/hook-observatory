@@ -44,13 +44,11 @@ var (
 		functools glob hashlib io itertools json math os os.path pathlib random re
 		shutil statistics string sys textwrap time typing unicodedata`)
 	vcPyImport = regexp.MustCompile(`(?:\bfrom\s+(\S+)\s+)?\bimport\b([^\n;#'"]*)`)
-	vcPyRuns   = regexp.MustCompile(`__(dict|builtins|class|globals|getattribute|loader|spec|subclasses)__|\b(vars|globals|locals)\s*\(|\.\s*(system|popen|exec|spawn|posix_spawn|fork|startfile)|(^|[^.\w])(eval|exec|compile|getattr|__import__)\s*\(`)
+	vcPyRuns   = regexp.MustCompile(`__(dict|builtins|class|globals|getattribute|import|loader|spec|subclasses)__|\b(system|popen|posix_spawn\w*|spawn[lv]\w*|exec[lv]\w*|fork|forkpty|startfile|getattr|attrgetter|methodcaller|vars|globals|locals)\b|\.\s*(exec|spawn)|(^|[^.\w])(eval|exec|compile)\b`)
 )
 
 // vcMessageFlag is git's -m, alone or at the end of a cluster such as -am.
 var vcMessageFlag = regexp.MustCompile(`^-[aAiqnosv]*m$`)
-
-var vcExecWord = regexp.MustCompile(`^exec$`)
 
 // vcGitHooks: git runs these files by itself, and there are too many ways to
 // write one (a redirect, cp, Python, log --output) to follow each. Naming them
@@ -61,8 +59,8 @@ var (
 )
 
 // vcGitPrograms: settings that make a reading git command start a program (an
-// external diff, a pager, a file monitor).
-var vcGitPrograms = regexp.MustCompile(`\bGIT_[A-Z_]+=|\bgit\b[^\n;|&]*\s(-c|--config-env|--exec-path|--ext-diff|--textconv|-O\S+|--open-files-in-pager)\b`)
+// external diff, a pager, an editor, a transport), or a file that holds them.
+var vcGitPrograms = regexp.MustCompile(`\bGIT_[A-Z_]+=|\b(EDITOR|VISUAL|PAGER|PATH|SSH_\w+|LD_\w+|DYLD_\w+)=|\bgit/config\b|\.git\b[^\s;|&]*/config\b|\.gitconfig\b|\.gitattributes\b|\bgit\b[^\n;|&]*\s(-c|--config-env|--exec-path|--exec|--ext-diff|--textconv|--up\w*|--rec\w*|-O\S+|--open-files-in-pager)\b`)
 
 // vcRunsCommand matches the search options that start another program.
 var vcRunsCommand = regexp.MustCompile(`^['"]*--(pre|filter|pager|hostname-bin)\b`)
@@ -168,7 +166,7 @@ func vcBlankInertText(command string) string {
 		case name == "python3" || name == "python":
 			passive = passive && vcPythonShown(args, shown, scripts, source) && vcPythonPlain(command)
 		case name == "codex":
-			passive = passive && matches(args, vcExecWord)
+			passive = passive && len(args) > 0 && args[0].Lit() == "exec"
 		case vcPassive[name]:
 			passive = passive && !matches(args, vcRunsCommand)
 		default:

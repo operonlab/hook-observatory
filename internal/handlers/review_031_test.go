@@ -14,6 +14,14 @@ func TestIndirectCommitsStayGated(t *testing.T) {
 		"echo 'git commit -qm x' > s.sh; git -c diff.external='sh s.sh' diff HEAD",
 		"echo 'git commit -qm x' > s.sh; GIT_EXTERNAL_DIFF='sh s.sh' git diff HEAD",
 		"echo 'git commit -qm x' > s.sh; export GIT_EXTERNAL_DIFF='sh s.sh'; git diff HEAD",
+		"echo 'git commit -qm x' > s.sh; git fetch --upload-pack='sh s.sh' .",
+		"echo 'git commit -qm x' > s.sh; git push --receive-pack='sh s.sh' .",
+		"echo 'git commit -qm x' > s.sh; EDITOR='sh s.sh' git tag -a v1",
+		"echo 'git commit -qm x' > s.sh; printf '[diff]\\n external = sh s.sh\\n' >> .git/config; git diff HEAD",
+		`python3 -c 'import os; f = os.system; f("git commit -qm x")'`,
+		`python3 -c 'from os.path import os as o; g = getattr; g(o, "sys" + "tem")("git commit -qm x")'`,
+		`python3 -c 'e = eval; e("git commit -qm x")'`,
+		`codex login exec "git commit -qm x"`,
 	} {
 		if _, gated := vcGatedCommand(command); !gated {
 			t.Errorf("not gated: %s", command)
@@ -21,7 +29,9 @@ func TestIndirectCommitsStayGated(t *testing.T) {
 	}
 	for _, command := range []string{
 		`rg "git commit" docs`, `printf '%s\n' "never git commit here"`,
-		`python3 -c 'print("git commit"); print(__name__)'`, `git log --grep "git commit"`,
+		`python3 -c 'print("git commit"); print(__name__)'`,
+		`python3 -c 'import re; print(re.compile("git commit").pattern)'`,
+		`codex exec --sandbox read-only "Do not git commit."`, `git fetch origin && echo "git commit later"`, `git log --grep "git commit"`,
 	} {
 		if _, gated := vcGatedCommand(command); gated {
 			t.Errorf("gated: %s", command)
