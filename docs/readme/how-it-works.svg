@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="420" viewBox="0 0 900 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title>How hook-observatory works</title>
+  <desc>Nine coding-agent CLIs send their hook events to one hook-observatory binary. It parses each CLI's payload, runs shared handlers in sequence or as a behavior tree, and answers in that CLI's own format.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="900" height="420" rx="14" fill="#ffffff"/>
+
+  <!-- CLIs -->
+  <text x="110" y="36" text-anchor="middle" font-size="14" font-weight="600" fill="#24292f">Coding-agent CLIs</text>
+  <g font-size="13" fill="#24292f" text-anchor="middle">
+    <rect x="30" y="52"  width="160" height="30" rx="7" fill="#ddf4ff" stroke="#54aeff"/><text x="110" y="72">Claude Code</text>
+    <rect x="30" y="90"  width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="110">Codex</text>
+    <rect x="30" y="128" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="148">Antigravity (agy)</text>
+    <rect x="30" y="166" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="186">Grok</text>
+    <rect x="30" y="204" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="224">Copilot</text>
+    <rect x="30" y="242" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="262">Qwen Code</text>
+    <rect x="30" y="280" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="300">Hermes</text>
+    <rect x="30" y="318" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="338">Kimi Code</text>
+    <rect x="30" y="356" width="160" height="30" rx="7" fill="#f6f8fa" stroke="#d0d7de"/><text x="110" y="376">OpenCode (plugin)</text>
+  </g>
+
+  <!-- request / verdict arrows -->
+  <line x1="196" y1="190" x2="300" y2="190" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="248" y="180" text-anchor="middle" font-size="12" fill="#57606a">hook event</text>
+  <line x1="300" y1="250" x2="196" y2="250" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="248" y="270" text-anchor="middle" font-size="12" fill="#57606a">verdict, in</text>
+  <text x="248" y="285" text-anchor="middle" font-size="12" fill="#57606a">each CLI's format</text>
+
+  <!-- binary -->
+  <rect x="304" y="52" width="292" height="334" rx="12" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
+  <text x="450" y="82" text-anchor="middle" font-size="16" font-weight="700" fill="#24292f">hook-observatory</text>
+  <text x="450" y="100" text-anchor="middle" font-size="12" fill="#57606a">one Go binary, no interpreter</text>
+  <g font-size="13" fill="#24292f">
+    <rect x="324" y="118" width="252" height="54" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="340" y="140" font-weight="600">1  Parse</text>
+    <text x="340" y="160" font-size="12" fill="#57606a">--dialect maps tool names to canonical ones</text>
+    <rect x="324" y="184" width="252" height="74" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="340" y="206" font-weight="600">2  Dispatch</text>
+    <text x="340" y="226" font-size="12" fill="#57606a">gates first, then the rest within a budget</text>
+    <text x="340" y="244" font-size="12" fill="#57606a">sequential, or a behavior tree per event</text>
+    <rect x="324" y="270" width="252" height="54" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+    <text x="340" y="292" font-weight="600">3  Render</text>
+    <text x="340" y="312" font-size="12" fill="#57606a">JSON and exit code the CLI expects</text>
+    <text x="450" y="356" text-anchor="middle" font-size="12" fill="#57606a">a crash answers with an empty result</text>
+  </g>
+
+  <!-- handlers -->
+  <line x1="600" y1="220" x2="676" y2="220" stroke="#57606a" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="780" y="36" text-anchor="middle" font-size="14" font-weight="600" fill="#24292f">Shared handlers</text>
+  <g font-size="13" fill="#24292f">
+    <rect x="680" y="52"  width="200" height="56" rx="8" fill="#ffebe9" stroke="#ff8182"/>
+    <text x="694" y="74" font-weight="600">Gates</text><text x="694" y="94" font-size="12" fill="#57606a">shell, secrets, commit, stop</text>
+    <rect x="680" y="118" width="200" height="56" rx="8" fill="#dafbe1" stroke="#4ac26b"/>
+    <text x="694" y="140" font-weight="600">Rewrites</text><text x="694" y="160" font-size="12" fill="#57606a">command rewrite, formatting</text>
+    <rect x="680" y="184" width="200" height="56" rx="8" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="694" y="206" font-weight="600">Context</text><text x="694" y="226" font-size="12" fill="#57606a">recall, briefings, hand-offs</text>
+    <rect x="680" y="250" width="200" height="56" rx="8" fill="#fbefff" stroke="#c297ff"/>
+    <text x="694" y="272" font-weight="600">Notifications</text><text x="694" y="292" font-size="12" fill="#57606a">voice, terminal, status</text>
+    <rect x="680" y="316" width="200" height="56" rx="8" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="694" y="338" font-weight="600">Telemetry</text><text x="694" y="358" font-size="12" fill="#57606a">timings, events spool</text>
+  </g>
+</svg>
