@@ -110,6 +110,8 @@ cd hook-observatory
 
 只有在處理器不與同一事件的其他處理器共用檔案、設定鍵或程序層級狀態時，才會標記為 `Parallel`。`SubagentStop` 使用樹狀模式時，完成檢查關卡也會自動偵測並執行專案檢查（ruff、lint、typecheck），一次最多三項；專案的 `.verify.json` 仍依序執行，除非設定 `"parallel": true`。
 
+這些檢查關卡是提醒漏做步驟的 agent，不是沙箱：存心要繞過的程式還是繞得過。
+
 ## 設定
 
 預設值（`config.example.yaml`）已內建在執行檔裡。你的覆寫設定寫在根目錄的 `config.yaml`，根目錄預設是 `~/.hook-observatory/`；安裝程式會先放一份在那裡。

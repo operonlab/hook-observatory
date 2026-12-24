@@ -135,6 +135,8 @@ handlers of the same event. With `SubagentStop` in tree mode, the completion gat
 auto-detected checks (ruff, lint, typecheck) up to three at a time; a project's `.verify.json` stays
 sequential unless it sets `"parallel": true`.
 
+The gates are reminders for an agent that forgot a step, not a sandbox: a program that sets out to get past them can.
+
 ## Configuration
 
 The defaults (`config.example.yaml`) are built in. Your overrides go in `config.yaml` in the root directory,
