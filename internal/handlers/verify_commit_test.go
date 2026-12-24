@@ -694,3 +694,23 @@ func TestVerifyCommitUndeterminableDoesNotBlock(t *testing.T) {
 		t.Errorf("undeterminable must not block, got %q", res.Reason)
 	}
 }
+
+func TestVerifyCommitStaleMarkerReadsTheRepoTheCommitIsIn(t *testing.T) {
+	dir, other := vcTestRepo(t), vcTestRepo(t)
+	if err := os.WriteFile(vcMarker, []byte{}, 0o644); err != nil {
+		t.Skipf("cannot write marker: %v", err)
+	}
+	defer os.Remove(vcMarker)
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(vcMarker, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("edited"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := verifyCommitHandle("PreToolUse", "Bash",
+		map[string]any{"command": "git -C " + other + " log -1; " + vcTestCommitCmd}, `{"cwd":"`+dir+`"}`)
+	if !res.IsBlock() || !strings.Contains(res.Reason, "a.txt") {
+		t.Errorf("edit in the committed repo must be seen, got %q %q", res.Decision, res.Reason)
+	}
+}

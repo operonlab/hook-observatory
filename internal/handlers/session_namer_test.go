@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"github.com/joneshong/hook-observatory/internal/core"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -370,6 +371,23 @@ func TestSessionNamerApplyTitleAppliesOnCollisionName(t *testing.T) {
 	}
 }
 
+// TestSessionNamerApplyTitleAppliesOnAutoName verifies nameSource:"auto" —
+// the value Claude Code 2.1.35x writes for its own generated session name —
+// is safe to replace. Before it was listed, every session was skipped.
+func TestSessionNamerApplyTitleAppliesOnAutoName(t *testing.T) {
+	dir := withSessionNamerHome(t)
+	registryPath := sessionNamerRegistryPathFor(dir)
+	sessionNamerRecordSuccess(registryPath, "sess-auto", "fix-session-namer", "cyan")
+	writeSessionRecord(t, sessionNamerSessionsDirFor(dir), "1240.json", "sess-auto", "auto")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sess-auto")
+	t.Cleanup(func() { os.Remove("/tmp/.claude-title-applied-sess-auto") })
+
+	res := sessionNamerHandleColorHint("UserPromptSubmit", "", nil, "")
+	if res.SessionTitle != "fix-session-namer" {
+		t.Errorf("SessionTitle = %q, want fix-session-namer", res.SessionTitle)
+	}
+}
+
 // TestSessionNamerApplyTitleSkipsHookNamedSession verifies a session already
 // named by a prior hook application (nameSource:"hook") is left alone too —
 // not just "user".
@@ -534,5 +552,36 @@ func TestSessionNamerRunAttemptSkipsIfAlreadyNamed(t *testing.T) {
 	}
 	if got := sessionNamerAttemptsOf(entry); got != 1 {
 		t.Errorf("attempts = %d, want unchanged at 1 (no extra attempt burned)", got)
+	}
+}
+
+// Other CLIs share this binary but have no session title or color for a hook
+// to set; Codex sends no --dialect flag, only its rollout path tells it apart.
+func TestSessionNamerRunsOnlyForClaudeCode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dialect, transcript string
+		want                bool
+	}{
+		"claude": {core.DialectClaude, "/x/.claude/projects/-x/only-claude.jsonl", true},
+		"codex":  {core.DialectClaude, "/x/.codex/sessions/2026/12/22/rollout-2026-12-22T10-55-37-only-claude.jsonl", false},
+		"agy":    {core.DialectAgy, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withSessionNamerHome(t)
+			t.Setenv("HOME", t.TempDir())
+			core.Reset()
+			t.Cleanup(core.Reset)
+			registerSessionNamer()
+			ran := false
+			orig := sessionNamerStartFn
+			sessionNamerStartFn = func(*exec.Cmd) { ran = true }
+			t.Cleanup(func() { sessionNamerStartFn = orig })
+
+			raw := `{"session_id":"only-claude","transcript_path":"` + tc.transcript + `"}`
+			core.DispatchDialect("Stop", tc.dialect, raw)
+			if ran != tc.want {
+				t.Errorf("namer ran = %v, want %v", ran, tc.want)
+			}
+		})
 	}
 }

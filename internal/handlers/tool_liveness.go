@@ -31,6 +31,7 @@ func init() {
 		Handler:    toolLivenessHandle,
 		Critical:   false,
 		ModuleName: "maintenance",
+		ClaudeOnly: true,
 	})
 }
 

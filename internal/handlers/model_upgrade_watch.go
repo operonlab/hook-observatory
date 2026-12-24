@@ -28,6 +28,7 @@ func init() {
 		Handler:    modelUpgradeWatchHandle,
 		Critical:   false,
 		ModuleName: "briefing",
+		ClaudeOnly: true,
 	})
 }
 

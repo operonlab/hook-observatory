@@ -120,6 +120,7 @@ macOS에서는 `git pull` 후 `make install`로 바이너리를 다시 빌드해
 | `HOOK_DISPATCHER_ROOT` | 같은 설정의 이전 이름이며 여전히 사용할 수 있음 |
 | `HOOK_OBS_TREE_EVENTS` | 트리로 실행할 이벤트를 쉼표로 구분해 지정. `dispatcher.tree_events`를 덮어씀 |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | 모든 데이터와 응답을 `<dir>/<event>.jsonl`에 기록 |
+| `CLAUDE_SESSION_NAMER` | `native`로 설정하면 tmux에서 Claude Code가 붙인 세션 제목과 색상을 입력란 테두리에 표시 |
 
 설정의 `handlers:` 아래에 있는 핸들러 모듈:
 

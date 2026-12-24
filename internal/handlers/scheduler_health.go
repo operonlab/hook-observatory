@@ -34,6 +34,7 @@ func init() {
 		Handler:    schedulerHealthHandle,
 		Critical:   false,
 		ModuleName: "maintenance",
+		ClaudeOnly: true,
 	})
 }
 

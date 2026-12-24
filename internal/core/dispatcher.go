@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,10 @@ type Entry struct {
 	// Parallel is safe only when this handler has no shared writes, read-after-write
 	// dependency on another handler, or process-wide state changes.
 	Parallel bool
+	// ClaudeOnly entries are skipped when another CLI is calling: reports about
+	// the operator's machine, which a coding agent elsewhere would take for its
+	// own errors and go investigate.
+	ClaudeOnly bool
 }
 
 // Observer brackets a dispatch without taking part in it: Before runs ahead of
@@ -211,7 +216,8 @@ func DispatchDialect(eventType, dialect, rawInput string) string {
 		}
 	}
 
-	entries := enabledEntries(eventType)
+	fromClaude := calledByClaude(dialect, rawInput)
+	entries := enabledEntries(eventType, fromClaude)
 	criticals, deferrables := splitByCriticality(entries)
 	obs := enabledObservers(eventType)
 
@@ -240,7 +246,7 @@ func DispatchDialect(eventType, dialect, rawInput string) string {
 
 	if alsoSessionEnd {
 		const sessionEnd = "SessionEnd"
-		endEntries := enabledEntries(sessionEnd)
+		endEntries := enabledEntries(sessionEnd, fromClaude)
 		endCriticals, endDeferrables := splitByCriticality(endEntries)
 		endObservers := enabledObservers(sessionEnd)
 		for _, o := range endObservers {
@@ -362,7 +368,29 @@ func runHandlerPhase(eventType string, criticals, deferrables []Entry, toolName 
 	return stats
 }
 
-func enabledEntries(eventType string) []Entry {
+// calledByClaude reports whether Claude Code itself is calling. The dialect is
+// not enough: ~/.codex/hooks.json passes no --dialect, so Codex arrives as
+// "claude". Its transcript is always a rollout-*.jsonl; Claude Code's is
+// <session id>.jsonl. An explicit null is Codex too (a run it keeps no transcript
+// for); Claude Code always sends a path. When the payload cannot tell, the answer is yes, because a
+// report shown once too often is cheaper than one that silently disappears.
+func calledByClaude(dialect, rawInput string) bool {
+	if dialect != DialectClaude {
+		return false
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(rawInput), &payload) != nil {
+		return true
+	}
+	transcript, sent := payload["transcript_path"]
+	if sent && transcript == nil {
+		return false
+	}
+	path, _ := transcript.(string)
+	return !strings.HasPrefix(filepath.Base(path), "rollout-")
+}
+
+func enabledEntries(eventType string, fromClaude bool) []Entry {
 	regMu.Lock()
 	defer regMu.Unlock()
 	raw := registry[eventType]
@@ -373,6 +401,9 @@ func enabledEntries(eventType string) []Entry {
 			continue
 		}
 		if !moduleAllowed(e.ModuleName) {
+			continue
+		}
+		if e.ClaudeOnly && !fromClaude {
 			continue
 		}
 		out = append(out, e)

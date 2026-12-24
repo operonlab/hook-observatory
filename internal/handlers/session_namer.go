@@ -50,12 +50,15 @@ var sessionNamerValidColors = map[string]struct{}{
 // attempt, win or lose.
 const sessionNamerMaxAttempts = 2
 
-func init() {
+func init() { registerSessionNamer() }
+
+func registerSessionNamer() {
 	core.Register("Stop", core.Entry{
 		Matcher:    "",
 		Handler:    sessionNamerHandle,
 		Critical:   false,
 		ModuleName: "sessionflow",
+		ClaudeOnly: true,
 	})
 	// Critical: true — file IO only (registry + ~/.claude/sessions scan), and
 	// the title only reaches Claude Code if this runs on the prompt it is
@@ -68,6 +71,7 @@ func init() {
 		Handler:    sessionNamerHandleColorHint,
 		Critical:   true,
 		ModuleName: "sessionflow",
+		ClaudeOnly: true,
 	})
 }
 
@@ -98,6 +102,11 @@ func sessionNamerHandle(_, _ string, _ map[string]any, rawInput string) core.Hoo
 		}
 	}
 	if sessionID == "" {
+		return core.Allow()
+	}
+
+	if sessionNativeEnabled() {
+		sessionNativeMaybeLaunch(sessionID)
 		return core.Allow()
 	}
 
@@ -134,6 +143,10 @@ func sessionNamerHandleColorHint(_, _ string, _ map[string]any, _ string) core.H
 	sessionID := core.ClaudeSessionID()
 	if sessionID == "" {
 		return core.Allow()
+	}
+
+	if sessionNativeEnabled() {
+		return sessionNativeHandle(sessionID)
 	}
 
 	registry := sessionNamerLoadRegistry()
@@ -182,7 +195,7 @@ func sessionNamerColorHint(sessionID string, entryMap map[string]any) string {
 // first UserPromptSubmit of a session (-n flag, /rename, relay/fleet launch
 // names). So before applying, this looks up the session's CURRENT nameSource
 // in the live ~/.claude/sessions/<pid>.json registry and only proceeds when
-// it is "derived" or "collision" — an auto-generated name, safe to replace.
+// it is one of sessionNamerAutoNamedSources — an auto-generated name, safe to replace.
 // Any other nameSource ("user", "hook", ...) means someone or something
 // already named this session on purpose: the marker is still written so this
 // handler never checks again, but no title goes out.
@@ -227,9 +240,14 @@ func sessionNamerApplyTitle(sessionID string, entryMap map[string]any) string {
 // sessionNamerAutoNamedSources are the nameSource values that mean "nobody
 // deliberately picked this name" — safe for the one-time title apply to
 // overwrite. Any other value (user, hook, ...) was chosen on purpose.
+// Allowlist, not denylist: a nameSource Claude Code adds later must be
+// listed here before it is overwritten. "auto" is what 2.1.35x writes for its
+// own generated title; until it was listed every session was skipped
+// (marker "skipped:auto") and no title was applied for days.
 var sessionNamerAutoNamedSources = map[string]struct{}{
 	"derived":   {},
 	"collision": {},
+	"auto":      {},
 }
 
 // sessionNamerSessionsDir returns the directory holding Claude Code's live

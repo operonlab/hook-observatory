@@ -97,6 +97,11 @@ func main() {
 			}
 			handlers.SessionNamerRunnerMain(sessionID)
 			return
+		case "--session-native-runner":
+			if len(os.Args) > 3 {
+				handlers.SessionNativeRunnerMain(os.Args[2], os.Args[3])
+			}
+			return
 		case "--session-color-runner":
 			sessionID, color, pane := "", "", ""
 			if len(os.Args) > 2 {

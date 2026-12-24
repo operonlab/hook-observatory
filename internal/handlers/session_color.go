@@ -34,6 +34,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/joneshong/hook-observatory/internal/core"
 )
@@ -294,16 +295,36 @@ type sessionColorTmux interface {
 	CurrentCommand(pane string) (string, error)
 }
 
+var (
+	sessionColorDimRunRe = regexp.MustCompile(`\x1b\[(?:0;)?2m[^\x1b]*`)
+	sessionColorSGRRe    = regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+)
+
+// sessionColorPlainScreen strips styling from a capture-pane -e screen, along
+// with the dim ghost text Claude Code suggests in an empty input box — kept,
+// it reads as something the user is typing. Rule lines can be dim too and
+// locate the box, so they keep their text.
+func sessionColorPlainScreen(screen string) string {
+	lines := strings.Split(screen, "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, "────") {
+			line = sessionColorDimRunRe.ReplaceAllString(line, "")
+		}
+		lines[i] = sessionColorSGRRe.ReplaceAllString(line, "")
+	}
+	return strings.Join(lines, "\n")
+}
+
 // sessionColorRealTmux is the production sessionColorTmux, shelling out via
 // core.RunCmd — same tmuxBin constant cmux_notify.go already defines.
 type sessionColorRealTmux struct{}
 
 func (sessionColorRealTmux) CapturePane(pane string) (string, error) {
-	r := core.RunCmd([]string{tmuxBin, "capture-pane", "-p", "-t", pane}, "", 5*time.Second, "")
+	r := core.RunCmd([]string{tmuxBin, "capture-pane", "-ep", "-t", pane}, "", 5*time.Second, "")
 	if r == nil {
 		return "", fmt.Errorf("tmux capture-pane failed")
 	}
-	return r.Stdout, nil
+	return sessionColorPlainScreen(r.Stdout), nil
 }
 
 func (sessionColorRealTmux) SendLiteral(pane, text string) error {
@@ -428,7 +449,23 @@ func sessionColorRunAttempt(tmux sessionColorTmux, home, sessionID, color, pane 
 		return sessionColorSkipped, "transcript already has agent-color", true
 	}
 
-	target := "/color " + color
+	return sessionPaneSubmit(tmux, pane, "/color "+color, nil, func() bool {
+		screen, _ := tmux.CapturePane(pane)
+		return strings.Contains(screen, "Session color set to: "+color)
+	}, sleep)
+}
+
+// sessionPaneSquash drops whitespace: a long command wraps in a narrow pane
+// and loses the space at the break.
+func sessionPaneSquash(s string) string {
+	return strings.Join(strings.Fields(s), "")
+}
+
+// sessionPaneSubmit types one slash command into pane once its input box is
+// idle and empty. ownsPane (nil = skip) is asked right before typing, because
+// the wait is long enough for the pane to be handed to another session.
+func sessionPaneSubmit(tmux sessionColorTmux, pane, target string, ownsPane, confirmed func() bool, sleep func(time.Duration)) (outcome sessionColorOutcome, detail string, finalize bool) {
+	want := sessionPaneSquash(target)
 	for try := 0; try < sessionColorMaxTries; try++ {
 		screen, err := tmux.CapturePane(pane)
 		if err != nil {
@@ -467,6 +504,10 @@ func sessionColorRunAttempt(tmux sessionColorTmux, home, sessionID, color, pane 
 			continue
 		}
 
+		if ownsPane != nil && !ownsPane() {
+			return sessionColorSkipped, "pane belongs to another session now", true
+		}
+
 		if err := tmux.SendLiteral(pane, target); err != nil {
 			sleep(sessionColorTryInterval)
 			continue
@@ -475,27 +516,28 @@ func sessionColorRunAttempt(tmux sessionColorTmux, home, sessionID, color, pane 
 
 		verifyScreen, err := tmux.CapturePane(pane)
 		if err != nil {
+			_ = tmux.SendBackspace(pane, utf8.RuneCountInString(target))
 			sleep(sessionColorTryInterval)
 			continue
 		}
 		after := sessionColorParsePane(verifyScreen)
+		got := sessionPaneSquash(after.Text)
 
 		switch {
-		case after.Found && after.Text == target:
+		case after.Found && got == want:
 			if err := tmux.SendEnter(pane); err != nil {
 				return sessionColorNotConfirmed, "send Enter failed: " + err.Error(), true
 			}
 			sleep(500 * time.Millisecond)
-			confirmScreen, _ := tmux.CapturePane(pane)
-			if strings.Contains(confirmScreen, "Session color set to: "+color) {
+			if confirmed() {
 				return sessionColorApplied, "", true
 			}
-			return sessionColorNotConfirmed, "confirmation text not seen after Enter", true
+			return sessionColorNotConfirmed, "no confirmation after Enter", true
 
-		case after.Found && len(after.Text) > len(target) && strings.HasSuffix(after.Text, target):
+		case after.Found && len(got) > len(want) && strings.HasSuffix(got, want):
 			// The user typed something just before we sent — restore their
 			// text and retry later rather than losing it.
-			_ = tmux.SendBackspace(pane, len(target))
+			_ = tmux.SendBackspace(pane, utf8.RuneCountInString(target))
 			sleep(sessionColorTryInterval)
 			continue
 

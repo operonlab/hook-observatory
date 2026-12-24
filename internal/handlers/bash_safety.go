@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -75,6 +76,7 @@ var (
 	// indirection is invisible here, so require the socket flag literally
 	// (2026-07-11 incident: shim fallthrough killed the live server + 4 sessions).
 	reTmuxKillServer = regexp.MustCompile(`\btmux\b([^\n]*?)\bkill-server\b`)
+	rePkillSignal    = regexp.MustCompile(`^-(?:\d+|(?:SIG)?[A-Z]{3,}\d?)$`)
 	reTmuxSocketFlag = regexp.MustCompile(`(?:^|\s)-[LS]\S*`)
 
 	// Automation on the owner's own /Applications/Google Chrome.app registers
@@ -132,6 +134,77 @@ func checkCommand(full string) string {
 	}
 
 	return ""
+}
+
+// GNU getopt on Linux moves a late option to the front; BSD does not.
+var pkillReadsLateOptionsAsPatterns = runtime.GOOS != "linux"
+
+// pkillOptionsWithValue are the BSD pkill options that take the next word.
+const pkillOptionsWithValue = "FGPUgtu"
+
+// pkillLateOption returns the first option-like word that follows a pattern.
+func pkillLateOption(cmd string) string {
+	words := shellWords(cmd)
+	for len(words) > 0 && (strings.Contains(words[0], "=") || words[0] == "command" || words[0] == "exec") {
+		words = words[1:]
+	}
+	if len(words) == 0 || (words[0] != "pkill" && !strings.HasSuffix(words[0], "/pkill")) {
+		return ""
+	}
+	pattern := false
+	for i := 1; i < len(words); i++ {
+		w := words[i]
+		switch {
+		case w == "--" && !pattern:
+			return ""
+		case len(w) > 1 && w[0] == '-' && pattern:
+			return w
+		case len(w) > 1 && w[0] == '-':
+			// a cluster such as -fu takes a value through its last letter; -TERM and -9 are signals
+			if !rePkillSignal.MatchString(w) && strings.ContainsRune(pkillOptionsWithValue, rune(w[len(w)-1])) {
+				i++
+			}
+		case strings.HasPrefix(w, "#"):
+			return ""
+		case strings.ContainsAny(w, "<>"):
+			if strings.HasSuffix(w, "<") || strings.HasSuffix(w, ">") {
+				i++ // the file is the next word
+			}
+		default:
+			pattern = true
+		}
+	}
+	return ""
+}
+
+// shellWords splits on blanks outside quotes and drops the quotes.
+func shellWords(s string) []string {
+	var out []string
+	var b strings.Builder
+	quote, in := rune(0), false
+	for _, r := range s {
+		switch {
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote != 0:
+			b.WriteRune(r)
+		case r == '\'' || r == '"':
+			quote, in = r, true
+		case r == ' ' || r == '\t' || r == '\n':
+			if in {
+				out = append(out, b.String())
+				b.Reset()
+				in = false
+			}
+		default:
+			b.WriteRune(r)
+			in = true
+		}
+	}
+	if in {
+		out = append(out, b.String())
+	}
+	return out
 }
 
 func checkSegment(cmd string) string {
@@ -196,6 +269,11 @@ func checkSegment(cmd string) string {
 	}
 	if reGhRepoDelete.MatchString(cmd) {
 		return "gh repo delete"
+	}
+	if late := pkillLateOption(cmd); late != "" && pkillReadsLateOptionsAsPatterns {
+		return "pkill with `" + late + "` after the pattern — macOS reads everything after the first pattern as more patterns, " +
+			"so `-u $USER` matches every process whose path holds the user name. " +
+			"Put options first, try it with pgrep, or kill the PID that `lsof -ti tcp:<port> -sTCP:LISTEN` gives"
 	}
 	if m := reTmuxKillServer.FindStringSubmatch(cmd); m != nil {
 		if !reTmuxSocketFlag.MatchString(m[1]) {

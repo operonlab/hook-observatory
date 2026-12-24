@@ -59,7 +59,8 @@ func evalGateHandle(_, toolName string, toolInput map[string]any, rawInput strin
 		return core.Allow()
 	}
 	command, _ := toolInput["command"].(string)
-	if !reCommitGate.MatchString(command) || reNoCommitForm.MatchString(command) {
+	command, gated := vcGatedCommand(command)
+	if !gated {
 		return core.Allow()
 	}
 
@@ -67,14 +68,21 @@ func evalGateHandle(_, toolName string, toolInput map[string]any, rawInput strin
 	if err != nil {
 		return core.Allow()
 	}
-	repo := ssResolveRepoDir(command, rawInput)
 	claudeDir := filepath.Join(home, ".claude")
-	// Only this checkout has rules/ and hooks/ under those names. A commit in
-	// ~/workshop staging a file called rules/foo.md is not what this guards.
-	if repo == "" || (repo != claudeDir && !strings.HasPrefix(repo, claudeDir+string(os.PathSeparator))) {
-		return core.Allow()
+	for _, repo := range vcCommitRepos(command, rawInput) {
+		// Only this checkout has rules/ and hooks/ under those names. A commit in
+		// another repo staging a file called rules/foo.md is not what this guards.
+		if repo != claudeDir && !strings.HasPrefix(repo, claudeDir+string(os.PathSeparator)) {
+			continue
+		}
+		if result := egCheckRepo(home, repo); result.IsBlock() {
+			return result
+		}
 	}
+	return core.Allow()
+}
 
+func egCheckRepo(home, repo string) core.HookResult {
 	staged := egStagedCovered(repo)
 	if len(staged) == 0 {
 		return core.Allow()

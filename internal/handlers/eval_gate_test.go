@@ -159,3 +159,58 @@ func TestEvalGateAllowsWhenGitCannotBeRead(t *testing.T) {
 		t.Errorf("unreadable git state must allow, got: %q", reason)
 	}
 }
+
+func TestEvalGateIgnoresTextThatCannotRun(t *testing.T) {
+	_, repo := egFixture(t, "rules/coding-discipline.md")
+	run := func(cmd string) bool {
+		return evalGateHandle("PreToolUse", "Bash", map[string]any{"command": cmd}, `{"cwd":"`+repo+`"}`).IsBlock()
+	}
+	for _, cmd := range []string{
+		"grep -n 'git commit' notes.md",
+		"grep -n 'git commit' notes.md; echo 'git merge'",
+		"git merge --quit; git merge --quit",
+		"git merge --quit; git log --grep='git commit'",
+	} {
+		if run(cmd) {
+			t.Errorf("nothing here writes a commit: %q", cmd)
+		}
+	}
+	if cmd := "grep -n 'git commit' notes.md; git commit -m x"; !run(cmd) {
+		t.Errorf("commit must reach the eval gate: %q", cmd)
+	}
+}
+
+func TestEvalGateNoCommitFormDoesNotCoverAChainedCommit(t *testing.T) {
+	// verify_commit closed this on 2026-09-21; eval_gate kept the old test.
+	_, repo := egFixture(t, "rules/coding-discipline.md")
+	for _, cmd := range []string{
+		"git merge --abort && git commit -m x",
+		"git merge --abort; git merge topic",
+		"git cherry-pick --skip || git cherry-pick abc1234",
+	} {
+		res := evalGateHandle("PreToolUse", "Bash", map[string]any{"command": cmd}, `{"cwd":"`+repo+`"}`)
+		if !res.IsBlock() || !strings.Contains(res.Reason, "EVAL GATE") {
+			t.Errorf("a chained commit must reach the eval gate: %q", cmd)
+		}
+	}
+}
+
+func TestEvalGateReadsTheRepoTheCommitIsIn(t *testing.T) {
+	// The first -C in the command may belong to a look at some other repo.
+	_, repo := egFixture(t, "rules/coding-discipline.md")
+	other := t.TempDir()
+	run := func(cmd, cwd string) bool {
+		return evalGateHandle("PreToolUse", "Bash", map[string]any{"command": cmd}, `{"cwd":"`+cwd+`"}`).IsBlock()
+	}
+	for _, cmd := range []string{
+		"git -C " + other + " log -1; git commit -m x",
+		"git -C " + other + " commit -m y; git -C " + repo + " commit -m x",
+	} {
+		if !run(cmd, repo) {
+			t.Errorf("commit in the covered repo must reach the eval gate: %q", cmd)
+		}
+	}
+	if cmd := "git -C " + repo + " log -1; git commit -m x"; run(cmd, other) {
+		t.Errorf("commit elsewhere must not reach the eval gate: %q", cmd)
+	}
+}

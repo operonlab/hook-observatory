@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -415,5 +416,204 @@ func TestDocSwapIrrelevantInputAllows(t *testing.T) {
 	}
 	if res := docSwapEdit("PostToolUse", "Write", map[string]any{"file_path": "x"}, rawIn); res.Message != "" {
 		t.Errorf("non-Edit tool on the Edit handler must be silent, got %q", res.Message)
+	}
+}
+
+// dswUndoTestEnv adds a throwaway undo directory on top of dswTestEnv.
+func dswUndoTestEnv(t *testing.T) (root, undo string) {
+	t.Helper()
+	root = dswTestEnv(t)
+	old := dswUndoDir
+	t.Cleanup(func() { dswUndoDir = old })
+	dswUndoDir = filepath.Join(root, "undo")
+	return root, filepath.Join(root, "undo")
+}
+
+func dswUndoFiles(t *testing.T, undo string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(undo)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read undo dir: %v", err)
+	}
+	var out []string
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// A large in-place deletion from a managed doc is the one change the Write gate
+// cannot see: Edit goes straight to disk and the cards are only committed once a
+// day. The file as it was must be on disk before the Edit runs.
+func TestDocSwapEditDeletionKeepsACopyFirst(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	target := filepath.Join(root, "docs", "card.md")
+	section := "## Old section\n" + strings.Repeat("一段之後會被刪掉的內容。", 30) + "\n"
+	original := "# Card\n\n" + section + "## Kept\nstays\n"
+	dswWrite(t, target, original)
+	_, rawIn := dswBash("", root)
+
+	res := docSwapEditDeletion("PreToolUse", "Edit", map[string]any{
+		"file_path": target, "old_string": section, "new_string": "",
+	}, rawIn)
+	if res.IsBlock() {
+		t.Fatalf("a deletion is kept, not blocked: %q", res.Reason)
+	}
+	if !strings.Contains(res.Message, "留底") {
+		t.Errorf("the message must say a copy was kept, got %q", res.Message)
+	}
+	files := dswUndoFiles(t, undo)
+	if len(files) != 1 {
+		t.Fatalf("want one copy, got %v", files)
+	}
+	got, err := os.ReadFile(filepath.Join(undo, files[0]))
+	if err != nil || string(got) != original {
+		t.Fatalf("the copy must be the file as it was before the Edit (err=%v)", err)
+	}
+}
+
+func TestDocSwapEditDeletionKeepsOnlyTheLastThree(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	target := filepath.Join(root, "docs", "card.md")
+	other := filepath.Join(root, "docs", "other.md")
+	big := strings.Repeat("要刪掉的字", 60)
+	dswWrite(t, other, "# Other\n"+big)
+	_, rawIn := dswBash("", root)
+	docSwapEditDeletion("PreToolUse", "Edit", map[string]any{"file_path": other, "old_string": big, "new_string": ""}, rawIn)
+	for i := 0; i < 5; i++ {
+		dswWrite(t, target, fmt.Sprintf("# Card v%d\n%s", i, big))
+		docSwapEditDeletion("PreToolUse", "Edit", map[string]any{"file_path": target, "old_string": big, "new_string": ""}, rawIn)
+	}
+	var mine, theirs int
+	var newest string
+	for _, f := range dswUndoFiles(t, undo) {
+		if strings.HasPrefix(f, "card.md.") {
+			mine++
+			if f > newest {
+				newest = f
+			}
+		} else if strings.HasPrefix(f, "other.md.") {
+			theirs++
+		}
+	}
+	if mine != 3 || theirs != 1 {
+		t.Fatalf("want the last 3 copies of card.md and other.md's own copy untouched, got card=%d other=%d", mine, theirs)
+	}
+	got, _ := os.ReadFile(filepath.Join(undo, newest))
+	if !strings.HasPrefix(string(got), "# Card v4") {
+		t.Errorf("the newest copy must be the last version, got %q", string(got)[:12])
+	}
+}
+
+func TestDocSwapEditDeletionQuietCases(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	managed := filepath.Join(root, "docs", "card.md")
+	unmanaged := filepath.Join(root, "notes.txt")
+	small := "少少幾個字"
+	big := strings.Repeat("要刪掉的字", 60)
+	dswWrite(t, managed, "# Card\n"+big+small)
+	dswWrite(t, unmanaged, big)
+	_, rawIn := dswBash("", root)
+	cases := []struct{ name, path, oldStr, newStr string }{
+		{"small deletion", managed, small, ""},
+		{"same-size replacement", managed, big, strings.Repeat("換成的字詞", 60)},
+		{"growth", managed, small, small + big},
+		{"unmanaged file", unmanaged, big, ""},
+	}
+	for _, c := range cases {
+		res := docSwapEditDeletion("PreToolUse", "Edit", map[string]any{"file_path": c.path, "old_string": c.oldStr, "new_string": c.newStr}, rawIn)
+		if res.Message != "" || res.IsBlock() {
+			t.Errorf("%s: want silence, got %+v", c.name, res)
+		}
+	}
+	if files := dswUndoFiles(t, undo); len(files) != 0 {
+		t.Errorf("no copy should be kept for these, got %v", files)
+	}
+}
+
+// replace_all removes every occurrence, so a 150-character cut repeated ten
+// times is 1500 characters gone even though old_string alone is under the bar.
+func TestDocSwapEditDeletionCountsReplaceAll(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	target := filepath.Join(root, "docs", "card.md")
+	chunk := strings.Repeat("樣", 150)
+	dswWrite(t, target, "# Card\n"+strings.Repeat(chunk+"\n", 10))
+	_, rawIn := dswBash("", root)
+	docSwapEditDeletion("PreToolUse", "Edit", map[string]any{
+		"file_path": target, "old_string": chunk, "new_string": "", "replace_all": true,
+	}, rawIn)
+	if files := dswUndoFiles(t, undo); len(files) != 1 {
+		t.Fatalf("10 x 150 characters removed must keep a copy, got %v", files)
+	}
+}
+
+func TestDocSwapEditDeletionThresholdEdge(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	target := filepath.Join(root, "docs", "card.md")
+	_, rawIn := dswBash("", root)
+	for _, n := range []int{dswDeletionRunes - 1, dswDeletionRunes} {
+		cut := strings.Repeat("字", n)
+		dswWrite(t, target, "# Card\n"+cut)
+		docSwapEditDeletion("PreToolUse", "Edit", map[string]any{"file_path": target, "old_string": cut, "new_string": ""}, rawIn)
+	}
+	if files := dswUndoFiles(t, undo); len(files) != 1 {
+		t.Fatalf("only the %d-character cut keeps a copy, got %v", dswDeletionRunes, files)
+	}
+}
+
+// A copy named earlier than older ones (the clock moved back) must not be the one
+// pruned: the message would point at a file that is gone.
+func TestDocSwapEditDeletionSurvivesClockGoingBack(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	target := filepath.Join(root, "docs", "card.md")
+	big := strings.Repeat("要刪掉的字", 60)
+	dswWrite(t, target, "# Card\n"+big)
+	sum := sha256.Sum256([]byte(target))
+	prefix := "card.md." + hex.EncodeToString(sum[:8]) + "."
+	if err := os.MkdirAll(undo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, ts := range []string{"29990101T000000.000000001", "29990101T000000.000000002", "29990101T000000.000000003"} {
+		dswWrite(t, filepath.Join(undo, prefix+ts), "future")
+	}
+	dswWrite(t, filepath.Join(undo, prefix+"20000101T000000.000000000.tmp"), "half-written")
+	_, rawIn := dswBash("", root)
+	res := docSwapEditDeletion("PreToolUse", "Edit", map[string]any{"file_path": target, "old_string": big, "new_string": ""}, rawIn)
+	var kept string
+	n := 0
+	for _, f := range dswUndoFiles(t, undo) {
+		if strings.HasSuffix(f, ".tmp") {
+			continue
+		}
+		n++
+		if b, _ := os.ReadFile(filepath.Join(undo, f)); strings.HasPrefix(string(b), "# Card") {
+			kept = f
+		}
+	}
+	if kept == "" {
+		t.Fatalf("the copy just made was pruned; message was %q", res.Message)
+	}
+	if n != dswUndoKeep {
+		t.Errorf("want %d copies kept, got %d", dswUndoKeep, n)
+	}
+	if !strings.Contains(res.Message, kept) {
+		t.Errorf("message must name the copy that exists (%s), got %q", kept, res.Message)
+	}
+}
+
+func TestDocSwapEditDeletionMissingTargetIsQuiet(t *testing.T) {
+	root, undo := dswUndoTestEnv(t)
+	_, rawIn := dswBash("", root)
+	res := docSwapEditDeletion("PreToolUse", "Edit", map[string]any{
+		"file_path": filepath.Join(root, "docs", "gone.md"), "old_string": strings.Repeat("字", 300), "new_string": "",
+	}, rawIn)
+	if res.Message != "" || res.IsBlock() {
+		t.Errorf("the Edit itself will fail on a missing file; this handler should stay quiet, got %+v", res)
+	}
+	if files := dswUndoFiles(t, undo); len(files) != 0 {
+		t.Errorf("nothing to copy, got %v", files)
 	}
 }

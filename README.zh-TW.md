@@ -120,6 +120,7 @@ cd hook-observatory
 | `HOOK_DISPATCHER_ROOT` | 同一設定的舊名稱，仍可使用 |
 | `HOOK_OBS_TREE_EVENTS` | 以逗號分隔、要使用樹狀執行的事件；覆寫 `dispatcher.tree_events` |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | 將每筆資料與回覆記錄到 `<dir>/<event>.jsonl` |
+| `CLAUDE_SESSION_NAMER` | 設為 `native`：在 tmux 裡，把 Claude Code 自己取的對話標題和一個顏色放到輸入框邊框 |
 
 設定檔 `handlers:` 底下的處理器模組：
 

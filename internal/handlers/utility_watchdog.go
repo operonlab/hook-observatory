@@ -48,6 +48,7 @@ func init() {
 		ModuleName: "briefing",
 	}
 	core.Register("SessionEnd", entry)
+	entry.ClaudeOnly = true
 	core.Register("SessionStart", entry)
 }
 

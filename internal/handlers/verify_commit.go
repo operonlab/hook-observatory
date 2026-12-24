@@ -109,13 +109,11 @@ func verifyCommitHandle(_, toolName string, toolInput map[string]any, rawInput s
 	}
 
 	command, _ := toolInput["command"].(string)
-	if !reCommitGate.MatchString(command) {
-		return core.Allow()
-	}
-	// Nothing will be written, so there is nothing to have verified. Blocking
-	// `git merge --abort` would make the gate an obstacle to cleaning up after
-	// a failed merge, which is when it is least welcome.
-	if vcOnlyNoCommitForms(command) {
+	// Forms like `git merge --abort` write nothing, so there is nothing to have
+	// verified. Blocking them would make the gate an obstacle to cleaning up
+	// after a failed merge, which is when it is least welcome.
+	command, gated := vcGatedCommand(command)
+	if !gated {
 		return core.Allow()
 	}
 
@@ -203,16 +201,34 @@ func verifyCommitHandle(_, toolName string, toolInput map[string]any, rawInput s
 // Blocking a commit on a measurement that did not happen is the worse failure
 // here, so "could not determine" reads as "do not block" and says nothing.
 func vcEditedSinceMark(markedAt time.Time, command, rawInput string) (bool, string) {
-	repo := ssResolveRepoDir(command, rawInput)
-	if repo == "" {
-		return false, ""
+	var newer []string
+	for _, repo := range vcCommitRepos(command, rawInput) {
+		newer = append(newer, vcEditedIn(repo, markedAt)...)
 	}
-	r := core.RunCmd([]string{"git", "status", "--porcelain"}, "", vcGitTimeout, repo)
-	if r == nil || r.ExitCode != 0 {
+	if len(newer) == 0 {
 		return false, ""
 	}
 
-	var newer []string
+	shown := newer
+	if len(shown) > 5 {
+		shown = shown[:5]
+	}
+	detail := fmt.Sprintf("驗證於 %s，之後這 %d 個檔案被改過：\n  %s",
+		markedAt.Format("15:04:05"), len(newer), strings.Join(shown, "\n  "))
+	if len(newer) > len(shown) {
+		detail += fmt.Sprintf("\n  … 另有 %d 個", len(newer)-len(shown))
+	}
+	return true, detail
+}
+
+func vcEditedIn(repo string, markedAt time.Time) (newer []string) {
+	if repo == "" {
+		return nil
+	}
+	r := core.RunCmd([]string{"git", "status", "--porcelain"}, "", vcGitTimeout, repo)
+	if r == nil || r.ExitCode != 0 {
+		return nil
+	}
 	for _, line := range strings.Split(r.Stdout, "\n") {
 		if len(line) < 4 || strings.HasPrefix(line, "??") {
 			continue
@@ -231,18 +247,5 @@ func vcEditedSinceMark(markedAt time.Time, command, rawInput string) (bool, stri
 			newer = append(newer, path)
 		}
 	}
-	if len(newer) == 0 {
-		return false, ""
-	}
-
-	shown := newer
-	if len(shown) > 5 {
-		shown = shown[:5]
-	}
-	detail := fmt.Sprintf("驗證於 %s，之後這 %d 個檔案被改過：\n  %s",
-		markedAt.Format("15:04:05"), len(newer), strings.Join(shown, "\n  "))
-	if len(newer) > len(shown) {
-		detail += fmt.Sprintf("\n  … 另有 %d 個", len(newer)-len(shown))
-	}
-	return true, detail
+	return newer
 }

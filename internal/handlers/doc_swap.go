@@ -14,6 +14,7 @@ package handlers
 //	PreToolUse  Bash   the mv itself — blocked without a matching receipt
 //	PreToolUse  Write  a whole-file overwrite — blocked, it skips the protocol
 //	PostToolUse Edit   a large pure insertion — warned, not blocked
+//	PreToolUse  Edit   a large deletion — the file as it was is copied aside first
 //
 // The Edit surface warns rather than blocks for two reasons. PostToolUse fires
 // after the write, so a block cannot prevent anything — it can only argue. And
@@ -35,7 +36,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/joneshong/hook-observatory/internal/core"
 )
@@ -50,6 +54,15 @@ func init() {
 	core.Register("PreToolUse", core.Entry{
 		Matcher:    "Write",
 		Handler:    docSwapWrite,
+		Critical:   true,
+		ModuleName: "doc_swap",
+	})
+	core.Register("PreToolUse", core.Entry{
+		Matcher: "Edit",
+		Handler: docSwapEditDeletion,
+		// Critical though it never blocks: a deferrable handler is skipped when
+		// the turn runs out of budget, and then the Edit goes ahead with no copy
+		// and no word about it. It does work only on a large deletion.
 		Critical:   true,
 		ModuleName: "doc_swap",
 	})
@@ -70,6 +83,16 @@ func init() {
 var (
 	dswManagedFile = dswPathFromEnv("DOC_SWAP_MANAGED", ".claude/data/doc-swap/managed.txt")
 	dswReceiptDir  = dswPathFromEnv("DOC_SWAP_RECEIPTS", ".claude/data/doc-swap/receipts")
+	dswUndoDir     = dswPathFromEnv("DOC_SWAP_UNDO", ".claude/data/doc-swap/undo")
+)
+
+// A deletion this large from a managed document gets a copy of the file kept
+// first: the Write surface stops whole-file rewrites, but an Edit goes straight to
+// disk. It keeps rather than blocks, because an agent stopped at the moment of
+// writing answers by cutting what it wrote.
+const (
+	dswDeletionRunes = 200
+	dswUndoKeep      = 3
 )
 
 func dswPathFromEnv(envKey, homeRel string) string {
@@ -365,6 +388,95 @@ func docSwapEdit(_, toolName string, toolInput map[string]any, rawInput string) 
 		growth, filepath.Base(path)))
 }
 
+// docSwapEditDeletion copies a managed file aside before an Edit that removes
+// dswDeletionRunes or more characters, keeping the last dswUndoKeep copies per
+// file. A copy that cannot be made is reported, and the Edit still goes ahead.
+func docSwapEditDeletion(_, toolName string, toolInput map[string]any, rawInput string) core.HookResult {
+	if toolName != "Edit" {
+		return core.Allow()
+	}
+	filePath, _ := toolInput["file_path"].(string)
+	if filePath == "" {
+		return core.Allow()
+	}
+	oldStr, _ := toolInput["old_string"].(string)
+	newStr, _ := toolInput["new_string"].(string)
+	replaceAll, _ := toolInput["replace_all"].(bool)
+	perHit := utf8.RuneCountInString(oldStr) - utf8.RuneCountInString(newStr)
+	if perHit <= 0 || (!replaceAll && perHit < dswDeletionRunes) {
+		return core.Allow()
+	}
+	globs, listErr := dswManagedGlobs()
+	if listErr != nil {
+		return dswListUnreadable(listErr)
+	}
+	path := dswAbs(filePath, dswCwd(rawInput))
+	if !dswIsManaged(path, globs) {
+		return core.Allow()
+	}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return core.Allow() // the Edit fails on its own; a message here is noise
+	}
+	if err != nil {
+		return core.Message(fmt.Sprintf("doc_swap: 讀不到 %s 來留底（%v），這次刪掉的內容沒有副本", filepath.Base(path), err))
+	}
+	removed := perHit
+	if replaceAll && oldStr != "" {
+		// replace_all removes every occurrence, not one
+		removed = perHit * strings.Count(string(data), oldStr)
+	}
+	if removed < dswDeletionRunes {
+		return core.Allow()
+	}
+	kept, err := dswKeepCopy(path, data)
+	if err != nil {
+		return core.Message(fmt.Sprintf("doc_swap: Edit 要從 %s 刪掉 %d 字，留底失敗（%v），這次刪掉的內容沒有副本", filepath.Base(path), removed, err))
+	}
+	return core.Message(fmt.Sprintf("Edit 要從 %s 刪掉 %d 字：刪除前的完整原檔已留底在 %s（每個檔留最近 %d 份）", filepath.Base(path), removed, kept, dswUndoKeep))
+}
+
+// dswKeepCopy writes data to the undo dir and prunes that file's older copies.
+// Names are <base>.<path hash>.<UTC time>, so one file's copies sort by time and
+// two files that share a base name never prune each other. The copy is written
+// to <name>.tmp and renamed, so a half-written file (disk full) is never counted
+// as a copy, and the copy just made is never the one pruned, even when the clock
+// has gone back and its name sorts first.
+func dswKeepCopy(path string, data []byte) (string, error) {
+	if err := os.MkdirAll(dswUndoDir, 0o700); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(path))
+	prefix := filepath.Base(path) + "." + hex.EncodeToString(sum[:8]) + "."
+	dst := filepath.Join(dswUndoDir, prefix+time.Now().UTC().Format("20060102T150405.000000000"))
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	ents, err := os.ReadDir(dswUndoDir)
+	if err != nil {
+		return dst, nil
+	}
+	var older []string
+	for _, e := range ents {
+		name := e.Name()
+		if strings.HasPrefix(name, prefix) && !strings.HasSuffix(name, ".tmp") && name != filepath.Base(dst) {
+			older = append(older, name)
+		}
+	}
+	sort.Strings(older)
+	for len(older) > dswUndoKeep-1 {
+		_ = os.Remove(filepath.Join(dswUndoDir, older[0]))
+		older = older[1:]
+	}
+	return dst, nil
+}
+
 // dswListUnreadable is the fail-open path: allow, and say once why the gate is
 // not standing. Silence here would be indistinguishable from "nothing is
 // managed", which is exactly the state a broken install produces.
@@ -381,6 +493,13 @@ func dswManagedGlobs() ([]string, error) {
 		return nil, fmt.Errorf("路徑未設定")
 	}
 	raw, err := os.ReadFile(dswManagedFile)
+	if os.IsNotExist(err) {
+		// No directory either: never set up, so nothing is managed. A directory
+		// without the list is a broken install and is reported.
+		if _, dirErr := os.Stat(filepath.Dir(dswManagedFile)); os.IsNotExist(dirErr) {
+			return nil, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

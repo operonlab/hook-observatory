@@ -53,9 +53,20 @@ var cmuxEventMap = map[string]string{
 	"Notification":     "notification",
 }
 
+var tmuxBin = findTmux()
+
+// findTmux: Homebrew's path first, because a hook can run with a PATH that lacks it.
+func findTmux() string {
+	for _, p := range []string{"/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/home/linuxbrew/.linuxbrew/bin/tmux"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return "tmux"
+}
+
 const (
 	cmuxBin           = "/opt/homebrew/bin/cmux"
-	tmuxBin           = "/opt/homebrew/bin/tmux"
 	cmuxNotifyTimeout = 5 * time.Second
 	relayTopic        = "cmux-notify"
 )

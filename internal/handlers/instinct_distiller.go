@@ -41,6 +41,7 @@ func init() {
 	// It spawns a Python worker per session end, so leave it off until the owner
 	// re-validates it. Uncomment to re-enable.
 	// core.Register("SessionEnd", entry)
+	entry.ClaudeOnly = true
 	core.Register("SessionStart", entry)
 }
 

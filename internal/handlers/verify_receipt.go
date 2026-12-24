@@ -69,6 +69,15 @@ func vcGatedRepos(command, rawInput string) ([]string, bool) {
 	return repos, true
 }
 
+// vcCommitRepos lists the repos the gated invocations write to. An ambiguous
+// command falls back to the one repo it names first.
+func vcCommitRepos(command, rawInput string) []string {
+	if repos, ok := vcGatedRepos(command, rawInput); ok {
+		return repos
+	}
+	return []string{ssResolveRepoDir(command, rawInput)}
+}
+
 func vcHasReceipts() bool {
 	entries, err := os.ReadDir(vcReceiptDir)
 	if err != nil {

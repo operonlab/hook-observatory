@@ -120,6 +120,7 @@ macOS では、`git pull` のあとに `make install` でバイナリを再ビ�
 | `HOOK_DISPATCHER_ROOT` | 同じ設定の古い名前。現在も使えます |
 | `HOOK_OBS_TREE_EVENTS` | ツリー実行するイベントをカンマ区切りで指定。`dispatcher.tree_events` を上書きします |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | すべてのデータと応答を `<dir>/<event>.jsonl` に記録 |
+| `CLAUDE_SESSION_NAMER` | `native` にすると、tmux 内で Claude Code 自身のセッション名と色を入力欄の枠に表示 |
 
 設定の `handlers:` 以下にあるハンドラーモジュール：
 

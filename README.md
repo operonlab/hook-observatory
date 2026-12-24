@@ -146,6 +146,7 @@ The defaults (`config.example.yaml`) are built in. Your overrides go in `config.
 | `HOOK_DISPATCHER_ROOT` | Older name for the same setting, still honored |
 | `HOOK_OBS_TREE_EVENTS` | Comma-separated events to run as a tree; overrides `dispatcher.tree_events` |
 | `HOOK_OBSERVATORY_CAPTURE_DIR` | Record every payload and response to `<dir>/<event>.jsonl` |
+| `CLAUDE_SESSION_NAMER` | `native`: in tmux, put Claude Code's own session title and a color on the prompt border |
 
 Handler modules, under `handlers:` in the config:
 

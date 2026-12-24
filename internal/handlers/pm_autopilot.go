@@ -18,7 +18,11 @@ func init() {
 		Handler:    pmAutopilotHandle,
 		ModuleName: "pm_autopilot",
 	}
-	core.Register("SessionStart", entry)
+	core.Register("SessionStart", core.Entry{
+		Handler:    pmAutopilotHandle,
+		ModuleName: "pm_autopilot",
+		ClaudeOnly: true,
+	})
 	core.Register("PostToolUse", core.Entry{
 		Matcher:    "Bash",
 		Handler:    pmAutopilotHandle,
